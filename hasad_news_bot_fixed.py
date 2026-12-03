@@ -218,7 +218,7 @@ NO_IMAGE_CATEGORIES = set()
 
 DEFAULT_OPINION_AUTHOR = "كتّاب عدن تايم"
 
-SOURCE_LABEL = "حصاد اليوم | متابعات"
+SOURCE_LABEL = "حصاد اليوم - خاص"
 
 TABLE_NAME = "posts"
 MAX_RETRIES = 6

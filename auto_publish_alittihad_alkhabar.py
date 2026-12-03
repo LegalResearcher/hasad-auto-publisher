@@ -811,7 +811,7 @@ def run():
             "excerpt": final_excerpt,
             "content": formatted_content,
             "category_id": category_id,
-            "source_type": "حصاد اليوم | متابعات",
+            "source_type": "حصاد اليوم - خاص",
             "source_url": it["link"],
             "status": "published",
             "word_count": words,
