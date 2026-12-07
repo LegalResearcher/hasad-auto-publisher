@@ -2513,7 +2513,11 @@ def sb_get_recent_published_titles(hours: int = PUBLISHED_TITLES_MAX_AGE_HOURS) 
 def sb_insert(record: dict) -> Optional[str]:
     url = f"{SUPABASE_URL}/rest/v1/{TABLE_NAME}"
     post_id = record.get("id") or str(uuid.uuid4())
-    record = {**record, "id": post_id}
+    record = {
+        **record,
+        "id": post_id,
+        "content_updated_at": record.get("content_updated_at") or datetime.now(timezone.utc).isoformat(),
+    }
     delay = 3
     for attempt in range(1, MAX_RETRIES + 1):
         try:
@@ -2614,9 +2618,11 @@ def update_published_post_cover_image(post_id: str, image_url: str) -> bool:
     """يحدّث صورة غلاف المقال المنشور فقط بعد وصول صورة رد Telegram."""
     url = f"{SUPABASE_URL}/rest/v1/{TABLE_NAME}"
     params = {"id": f"eq.{post_id}", "select": "id"}
+    now = datetime.now(timezone.utc).isoformat()
     payload = {
         "featured_image": image_url,
-        "updated_at": datetime.now(timezone.utc).isoformat(),
+        "updated_at": now,
+        "content_updated_at": now,
     }
     try:
         response = requests.patch(
@@ -2649,9 +2655,11 @@ def update_published_post_video_url(post_id: str, video_url: str) -> bool:
     """يحدّث رابط الفيديو الخارجي للمقال المنشور من رد Telegram."""
     url = f"{SUPABASE_URL}/rest/v1/{TABLE_NAME}"
     params = {"id": f"eq.{post_id}", "select": "id"}
+    now = datetime.now(timezone.utc).isoformat()
     payload = {
         "external_video_url": video_url,
-        "updated_at": datetime.now(timezone.utc).isoformat(),
+        "updated_at": now,
+        "content_updated_at": now,
     }
     try:
         response = requests.patch(
