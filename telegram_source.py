@@ -17,6 +17,7 @@ import requests
 
 CURSOR_KEY = "hasad_private_source_channel"
 CURSOR_TABLE = "bot_source_cursors"
+TWITTER_FORWARD_SETTING_KEY = "twitter_forward_enabled"
 REQUEST_TIMEOUT = 30
 MAX_TELEGRAM_DOWNLOAD_BYTES = 20 * 1024 * 1024
 PENDING_TWITTER_TTL = timedelta(minutes=30)
@@ -30,6 +31,7 @@ _VIDEO_HOST_RE = re.compile(
 )
 _VIDEO_EXT_RE = re.compile(r"\.(?:mp4|webm|mov|m3u8)(?:$|[?#])", re.IGNORECASE)
 _TWITTER_URGENT_MARKER_RE = re.compile(r"^[ \t]*تويتر(?=\s|$)")
+_RED_BREAKING_MARKER_RE = re.compile(r"^[ \t]*🔴[ \t]*")
 
 
 def extract_twitter_urgent_body(text: str | None) -> str | None:
@@ -49,6 +51,67 @@ def extract_twitter_urgent_body(text: str | None) -> str | None:
     if body.lstrip(" \t").startswith(":"):
         return None
     return body
+
+
+def is_twitter_site_transfer_enabled() -> bool:
+    """Read the admin-controlled switch; fail closed to the existing route."""
+    supabase_url = os.environ.get("SUPABASE_URL", "").rstrip("/")
+    service_key = os.environ.get("SUPABASE_SERVICE_KEY", "")
+    if not supabase_url or not service_key:
+        return False
+
+    try:
+        response = requests.get(
+            f"{supabase_url}/rest/v1/alymenet_bot_settings",
+            params={
+                "select": "enabled",
+                "setting_key": f"eq.{TWITTER_FORWARD_SETTING_KEY}",
+                "limit": "1",
+            },
+            headers={"apikey": service_key, "Authorization": f"Bearer {service_key}"},
+            timeout=REQUEST_TIMEOUT,
+        )
+        response.raise_for_status()
+        rows = response.json()
+        return bool(rows and rows[0].get("enabled"))
+    except (requests.RequestException, ValueError, KeyError, TypeError) as exc:
+        logger.warning("Could not read Twitter-to-site control state; using existing publish behavior: %s", exc)
+        return False
+
+
+def apply_twitter_site_transfer_mode(items: list[dict[str, Any]], enabled: bool) -> list[dict[str, Any]]:
+    """Route red-circle Telegram channel posts through the existing verbatim Twitter path."""
+    if not enabled:
+        return items
+
+    routed_items = []
+    for item in items:
+        if not item.get("_telegram_source") or item.get("_telegram_private_source"):
+            routed_items.append(item)
+            continue
+
+        original_text = str(item.get("_telegram_original_raw_text", item.get("raw_body", "")))
+        marker = _RED_BREAKING_MARKER_RE.match(original_text)
+        if not marker:
+            routed_items.append(item)
+            continue
+
+        body = original_text[marker.end():]
+        if body.startswith("\r\n"):
+            body = body[2:]
+        elif body.startswith(("\n", "\r")):
+            body = body[1:]
+        if not body.strip():
+            routed_items.append(item)
+            continue
+
+        routed_item = dict(item)
+        tagged_text = "تويتر\n" + body
+        routed_item["_telegram_original_raw_text"] = tagged_text
+        routed_item["raw_body"] = tagged_text
+        routed_items.append(routed_item)
+
+    return routed_items
 
 
 def _pending_twitter_state_path() -> str:

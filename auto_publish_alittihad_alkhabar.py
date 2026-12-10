@@ -101,7 +101,9 @@ from telegram_source import (
     download_telegram_photo,
     extract_twitter_urgent_body,
     fetch_telegram_items,
+    is_twitter_site_transfer_enabled,
     is_configured as is_telegram_source_configured,
+    apply_twitter_site_transfer_mode,
     merge_photo_replies_with_news_items,
 )
 
@@ -616,6 +618,11 @@ def run():
     try:
         if is_telegram_source_configured():
             telegram_items, telegram_cursor = fetch_telegram_items()
+            transfer_to_twitter_enabled = is_twitter_site_transfer_enabled()
+            telegram_items = apply_twitter_site_transfer_mode(
+                telegram_items,
+                transfer_to_twitter_enabled,
+            )
             telegram_pending_user_ids = {
                 str(item["_pending_twitter_user_id"])
                 for item in telegram_items
