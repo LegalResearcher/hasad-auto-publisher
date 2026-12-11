@@ -71,6 +71,24 @@ def strip_channel_footer(text: str) -> str:
     return stripped if stripped else text
 
 
+_BARE_TELEGRAM_LINK_RE = re.compile(r"(?:t\.me|telegram\.me)/\S+", re.IGNORECASE)
+
+
+def strip_links(text: str) -> str:
+    """Remove every URL (including scheme-less t.me links) from breaking-news text.
+
+    A line that held only a link disappears completely; other lines keep their text.
+    """
+    cleaned_lines = []
+    for line in (text or "").split("\n"):
+        stripped = _URL_RE.sub("", line.rstrip("\r"))
+        stripped = _BARE_TELEGRAM_LINK_RE.sub("", stripped)
+        if line.strip() and not stripped.strip():
+            continue
+        cleaned_lines.append(re.sub(r"[ \t]{2,}", " ", stripped).rstrip())
+    return "\n".join(cleaned_lines).strip()
+
+
 def extract_twitter_urgent_body(text: str | None) -> str | None:
     """Return the verbatim text after a leading «تويتر» trigger, or None."""
     value = text or ""
@@ -128,17 +146,23 @@ def apply_twitter_site_transfer_mode(items: list[dict[str, Any]], enabled: bool)
             continue
 
         original_text = str(item.get("_telegram_original_raw_text", item.get("raw_body", "")))
-        if not item.get("_telegram_editor_channel") or not _RED_BREAKING_MARKER_RE.match(original_text):
+        marker = _RED_BREAKING_MARKER_RE.match(original_text)
+        if not item.get("_telegram_editor_channel") or not marker:
             routed_items.append(item)
             continue
 
-        if not original_text.strip():
+        # نحذف علامة 🔴 من بداية المنشور ولا ننشرها في الأخبار العاجلة.
+        body = original_text[marker.end():]
+        if body.startswith("\r\n"):
+            body = body[2:]
+        elif body.startswith(("\n", "\r")):
+            body = body[1:]
+        if not body.strip():
             routed_items.append(item)
             continue
 
         routed_item = dict(item)
-        # Preserve the editor post verbatim, including its leading urgent mark.
-        tagged_text = "تويتر\n" + original_text
+        tagged_text = "تويتر\n" + body
         routed_item["_telegram_original_raw_text"] = tagged_text
         routed_item["raw_body"] = tagged_text
         routed_items.append(routed_item)
