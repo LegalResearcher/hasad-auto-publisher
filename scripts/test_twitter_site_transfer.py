@@ -75,7 +75,7 @@ class TwitterSiteTransferTests(unittest.TestCase):
         self.assertTrue(item["_telegram_editor_channel"])
         self.assertEqual(item["_telegram_chat_id"], "-1004304574424")
 
-    def test_toggle_state_is_read_from_existing_supabase_control_row(self):
+    def test_toggle_state_is_read_from_dedicated_breaking_news_setting(self):
         response = mock.Mock()
         response.json.return_value = [{"enabled": True}]
         with mock.patch.dict(os.environ, {
@@ -86,7 +86,7 @@ class TwitterSiteTransferTests(unittest.TestCase):
 
         self.assertEqual(
             get.call_args.kwargs["params"]["setting_key"],
-            "eq.twitter_forward_enabled",
+            "eq.hasad_editor_breaking_news_enabled",
         )
 
     def test_missing_toggle_row_defaults_to_disabled(self):

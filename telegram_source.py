@@ -17,7 +17,7 @@ import requests
 
 CURSOR_KEY = "hasad_private_source_channel"
 CURSOR_TABLE = "bot_source_cursors"
-TWITTER_FORWARD_SETTING_KEY = "twitter_forward_enabled"
+BREAKING_NEWS_TRANSFER_SETTING_KEY = "hasad_editor_breaking_news_enabled"
 DEFAULT_EDITOR_CHAT_ID = "-1004304574424"
 REQUEST_TIMEOUT = 30
 MAX_TELEGRAM_DOWNLOAD_BYTES = 20 * 1024 * 1024
@@ -102,7 +102,7 @@ def is_twitter_site_transfer_enabled() -> bool:
             f"{supabase_url}/rest/v1/alymenet_bot_settings",
             params={
                 "select": "enabled",
-                "setting_key": f"eq.{TWITTER_FORWARD_SETTING_KEY}",
+                "setting_key": f"eq.{BREAKING_NEWS_TRANSFER_SETTING_KEY}",
                 "limit": "1",
             },
             headers={"apikey": service_key, "Authorization": f"Bearer {service_key}"},
