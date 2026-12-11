@@ -105,6 +105,7 @@ from telegram_source import (
     is_configured as is_telegram_source_configured,
     apply_twitter_site_transfer_mode,
     merge_photo_replies_with_news_items,
+    strip_links,
 )
 
 # ══════════════════════════════════════════════════════════════════════
@@ -332,6 +333,8 @@ def _split_twitter_urgent_items(items: list[dict]) -> tuple[list[dict], list[dic
         if verbatim_text is None:
             regular_items.append(item)
             continue
+        # الأخبار العاجلة تُنشر بلا تذييل (يُحذف أعلاه) وبلا أي روابط.
+        verbatim_text = strip_links(verbatim_text)
         if not verbatim_text.strip():
             log.warning("⚠️ تم تجاهل منشور Telegram بدأ بكلمة «تويتر» لكنه لا يحتوي نص خبر بعدها.")
             continue
