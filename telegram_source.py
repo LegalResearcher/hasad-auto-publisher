@@ -32,6 +32,42 @@ _VIDEO_HOST_RE = re.compile(
 _VIDEO_EXT_RE = re.compile(r"\.(?:mp4|webm|mov|m3u8)(?:$|[?#])", re.IGNORECASE)
 _TWITTER_URGENT_MARKER_RE = re.compile(r"^[ \t]*تويتر(?=\s|$)")
 _RED_BREAKING_MARKER_RE = re.compile(r"^[ \t]*🔴[ \t]*")
+# تذييل القناة: سطر فاصل (_____ أو ----- ...) ثم «للاشتراك بقناة ... تيليجرام» ورابط القناة.
+_FOOTER_SEPARATOR_LINE_RE = re.compile(r"[ \t]*[_\-–—─━═=*~·.]{3,}[ \t]*")
+_FOOTER_SUBSCRIBE_RE = re.compile(r"للاشتراك")
+_FOOTER_CHANNEL_LINK_RE = re.compile(r"(?:https?://)?(?:t\.me|telegram\.me)/hasadalyoum\b", re.IGNORECASE)
+_FOOTER_ANY_TELEGRAM_LINK_RE = re.compile(r"^[ \t]*(?:https?://)?(?:t\.me|telegram\.me)/\S*[ \t]*$", re.IGNORECASE)
+
+
+def strip_channel_footer(text: str) -> str:
+    """Remove the trailing channel footer (separator + subscribe line + channel link).
+
+    Only a block at the very end of the text is removed, and only when it contains the
+    «للاشتراك» line or the hasadalyoum channel link. Text without such a footer is
+    returned untouched (including its trailing newlines).
+    """
+    lines = text.split("\n")
+    start = len(lines)
+    has_marker = False
+    for index in range(len(lines) - 1, -1, -1):
+        line = lines[index].rstrip("\r")
+        if not line.strip() or _FOOTER_SEPARATOR_LINE_RE.fullmatch(line):
+            start = index
+            continue
+        if _FOOTER_SUBSCRIBE_RE.search(line) or _FOOTER_CHANNEL_LINK_RE.search(line):
+            has_marker = True
+            start = index
+            continue
+        if _FOOTER_ANY_TELEGRAM_LINK_RE.match(line):
+            start = index
+            continue
+        break
+
+    if not has_marker:
+        return text
+    stripped = "\n".join(lines[:start]).rstrip()
+    # لا نحذف التذييل إذا كان المنشور كله تذييلاً؛ نُبقي النص كما ورد.
+    return stripped if stripped else text
 
 
 def extract_twitter_urgent_body(text: str | None) -> str | None:
@@ -50,7 +86,7 @@ def extract_twitter_urgent_body(text: str | None) -> str | None:
         body = re.sub(r"^[ \t]+", "", body, count=1)
     if body.lstrip(" \t").startswith(":"):
         return None
-    return body
+    return strip_channel_footer(body)
 
 
 def is_twitter_site_transfer_enabled() -> bool:
