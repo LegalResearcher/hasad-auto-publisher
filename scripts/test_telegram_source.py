@@ -153,6 +153,27 @@ class TelegramSourceItemTests(unittest.TestCase):
             "الخبر العاجل\nالتفاصيل كما وردت.\n",
         )
 
+    def test_twitter_urgent_trigger_strips_channel_footer(self):
+        original = (
+            "تويتر\nهجوم يمني يستهدف العمق السعودي دون تفعيل الإنذار المبكر\n\n"
+            "______________\n\nللاشتراك بقناة #حصاد_اليوم تيليجرام\nhttps://t.me/hasadalyoum"
+        )
+        self.assertEqual(
+            source.extract_twitter_urgent_body(original),
+            "هجوم يمني يستهدف العمق السعودي دون تفعيل الإنذار المبكر",
+        )
+
+    def test_channel_footer_is_removed_only_at_the_end_and_never_empties_the_post(self):
+        mid_link = "تويتر\nخبر https://t.me/hasadalyoum/55 في الوسط\nتكملة"
+        self.assertEqual(source.extract_twitter_urgent_body(mid_link), "خبر https://t.me/hasadalyoum/55 في الوسط\nتكملة")
+        only_footer = "تويتر\nللاشتراك بقناة #حصاد_اليوم تيليجرام\nhttps://t.me/hasadalyoum"
+        self.assertEqual(
+            source.extract_twitter_urgent_body(only_footer),
+            "للاشتراك بقناة #حصاد_اليوم تيليجرام\nhttps://t.me/hasadalyoum",
+        )
+        other_channel = "تويتر\nخبر\nhttps://t.me/otherchannel/12"
+        self.assertEqual(source.extract_twitter_urgent_body(other_channel), "خبر\nhttps://t.me/otherchannel/12")
+
     def test_twitter_urgent_trigger_requires_standalone_word_without_colon(self):
         self.assertIsNone(source.extract_twitter_urgent_body("تويتر: هذا لا يطابق الكلمة المتفق عليها"))
         self.assertIsNone(source.extract_twitter_urgent_body("تويتر : هذا لا يطابق الكلمة المتفق عليها"))
