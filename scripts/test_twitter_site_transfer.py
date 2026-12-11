@@ -11,18 +11,19 @@ import telegram_source as source  # noqa: E402
 
 
 class TwitterSiteTransferTests(unittest.TestCase):
-    def make_item(self, text, private=False):
+    def make_item(self, text, private=False, editor=True):
         item = {
             "title": text.splitlines()[0],
             "raw_body": text,
             "_telegram_original_raw_text": text,
             "_telegram_source": True,
+            "_telegram_editor_channel": editor,
         }
         if private:
             item["_telegram_private_source"] = True
         return item
 
-    def test_enabled_red_marker_enters_existing_twitter_route_verbatim(self):
+    def test_enabled_editor_post_with_red_marker_enters_verbatim_urgent_route(self):
         item = self.make_item("🔴 صنعاء: خبر عاجل\nتفاصيل الخبر\nتذييل المصدر")
 
         routed = source.apply_twitter_site_transfer_mode([item], enabled=True)
@@ -30,11 +31,11 @@ class TwitterSiteTransferTests(unittest.TestCase):
         self.assertEqual(len(routed), 1)
         self.assertEqual(
             routed[0]["_telegram_original_raw_text"],
-            "تويتر\nصنعاء: خبر عاجل\nتفاصيل الخبر\nتذييل المصدر",
+            "تويتر\n🔴 صنعاء: خبر عاجل\nتفاصيل الخبر\nتذييل المصدر",
         )
         self.assertEqual(
             source.extract_twitter_urgent_body(routed[0]["_telegram_original_raw_text"]),
-            "صنعاء: خبر عاجل\nتفاصيل الخبر\nتذييل المصدر",
+            "🔴 صنعاء: خبر عاجل\nتفاصيل الخبر\nتذييل المصدر",
         )
         self.assertEqual(item["_telegram_original_raw_text"], "🔴 صنعاء: خبر عاجل\nتفاصيل الخبر\nتذييل المصدر")
 
@@ -46,16 +47,33 @@ class TwitterSiteTransferTests(unittest.TestCase):
         self.assertIs(routed[0], item)
         self.assertEqual(routed[0]["_telegram_original_raw_text"], "🔴 صنعاء: خبر عاجل")
 
-    def test_only_channel_posts_with_leading_marker_are_routed(self):
+    def test_only_editor_posts_with_leading_marker_are_routed(self):
         ordinary = self.make_item("خبر عادي يبدأ بلا علامة")
         marked_later = self.make_item("تفاصيل الخبر\n🔴 ليست في البداية")
+        other_channel = self.make_item("🔴 خبر من القناة الأصلية", editor=False)
         private = self.make_item("🔴 رسالة خاصة موجودة مسبقًا", private=True)
 
         routed = source.apply_twitter_site_transfer_mode(
-            [ordinary, marked_later, private], enabled=True
+            [ordinary, marked_later, other_channel, private], enabled=True
         )
 
-        self.assertEqual(routed, [ordinary, marked_later, private])
+        self.assertEqual(routed, [ordinary, marked_later, other_channel, private])
+
+    def test_channel_parser_marks_editor_channel_for_routing(self):
+        update = {
+            "update_id": 20,
+            "channel_post": {
+                "message_id": 15,
+                "date": 1790360000,
+                "chat": {"id": -1004304574424},
+                "text": "🔴 عاجل\nنص الخبر",
+            },
+        }
+        with mock.patch.dict(os.environ, {"TELEGRAM_EDITOR_CHAT_ID": "-1004304574424"}):
+            item = source._to_news_item(update, {"-1009876543210", "-1004304574424"})
+
+        self.assertTrue(item["_telegram_editor_channel"])
+        self.assertEqual(item["_telegram_chat_id"], "-1004304574424")
 
     def test_toggle_state_is_read_from_existing_supabase_control_row(self):
         response = mock.Mock()

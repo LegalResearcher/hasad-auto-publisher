@@ -46,9 +46,13 @@ jobs:
       - name: إخفاء معرّف قناة المصدر من السجلات
         env:
           TELEGRAM_SOURCE_CHAT_ID: ${{ vars.TELEGRAM_SOURCE_CHAT_ID || secrets.TELEGRAM_SOURCE_CHAT_ID }}
+          TELEGRAM_EDITOR_CHAT_ID: ${{ vars.TELEGRAM_EDITOR_CHAT_ID || secrets.TELEGRAM_EDITOR_CHAT_ID || '-1004304574424' }}
         run: |
           if [ -n "$TELEGRAM_SOURCE_CHAT_ID" ]; then
             echo "::add-mask::$TELEGRAM_SOURCE_CHAT_ID"
+          fi
+          if [ -n "$TELEGRAM_EDITOR_CHAT_ID" ]; then
+            echo "::add-mask::$TELEGRAM_EDITOR_CHAT_ID"
           fi
 
       - name: تشغيل بوت النشر
@@ -59,6 +63,7 @@ jobs:
           TELEGRAM_BOT_TOKEN: ${{ secrets.TELEGRAM_BOT_TOKEN }}
           TELEGRAM_SOURCE_BOT_TOKEN: ${{ secrets.TELEGRAM_SOURCE_BOT_TOKEN }}
           TELEGRAM_SOURCE_CHAT_ID: ${{ vars.TELEGRAM_SOURCE_CHAT_ID || secrets.TELEGRAM_SOURCE_CHAT_ID }}
+          TELEGRAM_EDITOR_CHAT_ID: ${{ vars.TELEGRAM_EDITOR_CHAT_ID || secrets.TELEGRAM_EDITOR_CHAT_ID || '-1004304574424' }}
           GEMINI_PRIORITY_KEYS: ${{ secrets.GEMINI_PRIORITY_KEYS }}
           GEMINI_API_KEYS: ${{ secrets.GEMINI_API_KEYS }}
           GEMINI_API_KEY_GROUPS: ${{ secrets.GEMINI_API_KEY_GROUPS }}

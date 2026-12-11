@@ -18,6 +18,7 @@ import requests
 CURSOR_KEY = "hasad_private_source_channel"
 CURSOR_TABLE = "bot_source_cursors"
 TWITTER_FORWARD_SETTING_KEY = "twitter_forward_enabled"
+DEFAULT_EDITOR_CHAT_ID = "-1004304574424"
 REQUEST_TIMEOUT = 30
 MAX_TELEGRAM_DOWNLOAD_BYTES = 20 * 1024 * 1024
 PENDING_TWITTER_TTL = timedelta(minutes=30)
@@ -111,12 +112,12 @@ def is_twitter_site_transfer_enabled() -> bool:
         rows = response.json()
         return bool(rows and rows[0].get("enabled"))
     except (requests.RequestException, ValueError, KeyError, TypeError) as exc:
-        logger.warning("Could not read Twitter-to-site control state; using existing publish behavior: %s", exc)
+        logger.warning("Could not read editor-to-breaking-news control state; using existing publish behavior: %s", exc)
         return False
 
 
 def apply_twitter_site_transfer_mode(items: list[dict[str, Any]], enabled: bool) -> list[dict[str, Any]]:
-    """Route red-circle Telegram channel posts through the existing verbatim Twitter path."""
+    """Route only red-circle posts from Hasad's editor channel to verbatim breaking news."""
     if not enabled:
         return items
 
@@ -127,22 +128,17 @@ def apply_twitter_site_transfer_mode(items: list[dict[str, Any]], enabled: bool)
             continue
 
         original_text = str(item.get("_telegram_original_raw_text", item.get("raw_body", "")))
-        marker = _RED_BREAKING_MARKER_RE.match(original_text)
-        if not marker:
+        if not item.get("_telegram_editor_channel") or not _RED_BREAKING_MARKER_RE.match(original_text):
             routed_items.append(item)
             continue
 
-        body = original_text[marker.end():]
-        if body.startswith("\r\n"):
-            body = body[2:]
-        elif body.startswith(("\n", "\r")):
-            body = body[1:]
-        if not body.strip():
+        if not original_text.strip():
             routed_items.append(item)
             continue
 
         routed_item = dict(item)
-        tagged_text = "تويتر\n" + body
+        # Preserve the editor post verbatim, including its leading urgent mark.
+        tagged_text = "تويتر\n" + original_text
         routed_item["_telegram_original_raw_text"] = tagged_text
         routed_item["raw_body"] = tagged_text
         routed_items.append(routed_item)
@@ -302,13 +298,15 @@ def _post_link(chat: dict[str, Any], message_id: int) -> str:
     return f"https://t.me/c/{chat_id.lstrip('-')}/{message_id}"
 
 
-def _to_news_item(update: dict[str, Any], expected_chat_id: str) -> dict[str, Any] | None:
+def _to_news_item(update: dict[str, Any], expected_chat_id: str | set[str]) -> dict[str, Any] | None:
     post = update.get("channel_post") or update.get("edited_channel_post")
     if not isinstance(post, dict):
         return None
     is_edited_post = isinstance(update.get("edited_channel_post"), dict)
     chat = post.get("chat") or {}
-    if str(chat.get("id", "")) != expected_chat_id:
+    chat_id = str(chat.get("id", ""))
+    expected_chat_ids = {expected_chat_id} if isinstance(expected_chat_id, str) else expected_chat_id
+    if chat_id not in expected_chat_ids:
         return None
 
     original_raw_text = str(post.get("text") or post.get("caption") or "")
@@ -369,11 +367,13 @@ def _to_news_item(update: dict[str, Any], expected_chat_id: str) -> dict[str, An
             "pub_date": published_at,
             "raw_body": article_text,
             "_telegram_original_raw_text": article_text_original,
-            "source_feed": f"telegram://{expected_chat_id}",
+            "source_feed": f"telegram://{chat_id}",
             "image_url": None,
             "category": "أخبار وتقارير",
             "author": None,
             "_telegram_source": True,
+            "_telegram_chat_id": chat_id,
+            "_telegram_editor_channel": chat_id == os.environ.get("TELEGRAM_EDITOR_CHAT_ID", DEFAULT_EDITOR_CHAT_ID).strip(),
             "_telegram_photo_reply": bool(image_file_id) and is_attachment_reply,
             "_telegram_video_reply": bool(video_url) and is_attachment_reply,
             "_telegram_media_edit": is_media_edit,
@@ -394,11 +394,13 @@ def _to_news_item(update: dict[str, Any], expected_chat_id: str) -> dict[str, An
         "pub_date": published_at,
         "raw_body": raw_text,
         "_telegram_original_raw_text": original_raw_text,
-        "source_feed": f"telegram://{expected_chat_id}",
+        "source_feed": f"telegram://{chat_id}",
         "image_url": None,
         "category": "أخبار وتقارير",
         "author": None,
         "_telegram_source": True,
+        "_telegram_chat_id": chat_id,
+        "_telegram_editor_channel": chat_id == os.environ.get("TELEGRAM_EDITOR_CHAT_ID", DEFAULT_EDITOR_CHAT_ID).strip(),
         "_telegram_update_id": update_id,
         "_telegram_photo_file_id": image_file_id,
         "_telegram_video_url": video_url,
@@ -728,6 +730,19 @@ def fetch_telegram_items() -> tuple[list[dict[str, Any]], int | None]:
     last_update_id = get_last_update_id(supabase_url, service_key)
     _ensure_polling_mode(token)
     _verify_source_channel(token, expected_chat_id)
+    editor_chat_id = os.environ.get("TELEGRAM_EDITOR_CHAT_ID", DEFAULT_EDITOR_CHAT_ID).strip()
+    accepted_chat_ids = {expected_chat_id}
+    if editor_chat_id and editor_chat_id != expected_chat_id:
+        try:
+            _verify_source_channel(token, editor_chat_id)
+        except Exception as exc:
+            logger.warning(
+                "Editor channel %s is not available to the source bot; editor posts will not be processed: %s",
+                editor_chat_id,
+                exc,
+            )
+        else:
+            accepted_chat_ids.add(editor_chat_id)
     payload = _telegram_api_call(
         token,
         "getUpdates",
@@ -741,8 +756,8 @@ def fetch_telegram_items() -> tuple[list[dict[str, Any]], int | None]:
     updates = payload.get("result") or []
     if not updates:
         logger.info(
-            "Telegram source returned no pending channel or private-message updates for configured channel %s.",
-            expected_chat_id,
+            "Telegram source returned no pending channel or private-message updates for configured chats %s.",
+            sorted(accepted_chat_ids),
         )
         return [], None
 
@@ -770,7 +785,7 @@ def fetch_telegram_items() -> tuple[list[dict[str, Any]], int | None]:
         observed_chat_counts[observed_id] = observed_chat_counts.get(observed_id, 0) + 1
     matching_posts = [
         post for post in channel_posts
-        if str((post.get("chat") or {}).get("id", "")) == expected_chat_id
+        if str((post.get("chat") or {}).get("id", "")) in accepted_chat_ids
     ]
     matching_with_text = sum(
         bool((post.get("text") or post.get("caption") or "").strip())
@@ -796,18 +811,18 @@ def fetch_telegram_items() -> tuple[list[dict[str, Any]], int | None]:
     )
     if channel_posts and not matching_posts:
         logger.warning(
-            "Telegram channel_post/edited_channel_post chat IDs do not match TELEGRAM_SOURCE_CHAT_ID; observed IDs: %s.",
+            "Telegram channel_post/edited_channel_post chat IDs do not match configured source/editor chats; observed IDs: %s.",
             observed_chat_counts,
         )
     elif matching_posts and not matching_with_text:
         logger.warning(
-            "Telegram updates match the configured channel but contain no text/caption; "
+            "Telegram updates match a configured channel but contain no text/caption; "
             "text-only news cannot be rewritten. Matching posts with photos/image documents: %s.",
             matching_with_photo,
         )
     items = []
     for update in updates:
-        item = _to_news_item(update, expected_chat_id)
+        item = _to_news_item(update, accepted_chat_ids)
         if item is None and private_updates:
             item = _private_message_to_news_item(
                 update,

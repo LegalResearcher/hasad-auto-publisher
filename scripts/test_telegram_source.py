@@ -508,7 +508,13 @@ class TelegramPollingTests(unittest.TestCase):
         self.assertEqual(len(items), 1)
         self.assertEqual(items[0]["raw_body"], "عنوان\nمتن خام كامل")
         ensure_polling.assert_called_once_with("test-source-token")
-        verify_channel.assert_called_once_with("test-source-token", CHANNEL_ID)
+        self.assertEqual(
+            verify_channel.call_args_list,
+            [
+                mock.call("test-source-token", CHANNEL_ID),
+                mock.call("test-source-token", source.DEFAULT_EDITOR_CHAT_ID),
+            ],
+        )
         self.assertEqual(api_call.call_args.args[1], "getUpdates")
         self.assertEqual(api_call.call_args.args[2]["offset"], 9010)
         self.assertEqual(
