@@ -31,13 +31,22 @@ class TwitterSiteTransferTests(unittest.TestCase):
         self.assertEqual(len(routed), 1)
         self.assertEqual(
             routed[0]["_telegram_original_raw_text"],
-            "تويتر\n🔴 صنعاء: خبر عاجل\nتفاصيل الخبر\nتذييل المصدر",
+            "تويتر\nصنعاء: خبر عاجل\nتفاصيل الخبر\nتذييل المصدر",
         )
         self.assertEqual(
             source.extract_twitter_urgent_body(routed[0]["_telegram_original_raw_text"]),
-            "🔴 صنعاء: خبر عاجل\nتفاصيل الخبر\nتذييل المصدر",
+            "صنعاء: خبر عاجل\nتفاصيل الخبر\nتذييل المصدر",
         )
         self.assertEqual(item["_telegram_original_raw_text"], "🔴 صنعاء: خبر عاجل\nتفاصيل الخبر\nتذييل المصدر")
+
+    def test_strip_links_removes_all_links_and_keeps_text(self):
+        text = "خبر عاجل https://example.com/a?x=1 تفاصيل\nhttps://t.me/c/123/45\nt.me/hasadalyoum\nسطر أخير"
+        self.assertEqual(source.strip_links(text), "خبر عاجل تفاصيل\nسطر أخير")
+
+    def test_red_marker_alone_on_first_line_is_removed(self):
+        item = self.make_item("🔴\nنص الخبر")
+        routed = source.apply_twitter_site_transfer_mode([item], enabled=True)
+        self.assertEqual(routed[0]["_telegram_original_raw_text"], "تويتر\nنص الخبر")
 
     def test_disabled_mode_leaves_red_marker_on_existing_publish_path(self):
         item = self.make_item("🔴 صنعاء: خبر عاجل")
