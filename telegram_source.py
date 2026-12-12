@@ -157,6 +157,9 @@ def apply_twitter_site_transfer_mode(items: list[dict[str, Any]], enabled: bool)
             body = body[2:]
         elif body.startswith(("\n", "\r")):
             body = body[1:]
+        # «🔴: خبر» أو «🔴 : خبر»: نحذف النقطتين الفاصلتين أيضًا، وإلا يرفضها
+        # مسار «تويتر» (يمنع النقطتين بعد الكلمة) فيذهب الخبر إلى Gemini.
+        body = re.sub(r"^[ \t]*[:：][ \t]*", "", body)
         if not body.strip():
             routed_items.append(item)
             continue
