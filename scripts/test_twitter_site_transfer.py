@@ -48,6 +48,14 @@ class TwitterSiteTransferTests(unittest.TestCase):
         routed = source.apply_twitter_site_transfer_mode([item], enabled=True)
         self.assertEqual(routed[0]["_telegram_original_raw_text"], "تويتر\nنص الخبر")
 
+    def test_red_marker_followed_by_colon_still_routes_to_breaking(self):
+        for raw in ("🔴: عاجل خبر", "🔴 : عاجل خبر"):
+            routed = source.apply_twitter_site_transfer_mode([self.make_item(raw)], enabled=True)
+            self.assertEqual(
+                source.extract_twitter_urgent_body(routed[0]["_telegram_original_raw_text"]),
+                "عاجل خبر",
+            )
+
     def test_disabled_mode_leaves_red_marker_on_existing_publish_path(self):
         item = self.make_item("🔴 صنعاء: خبر عاجل")
 
