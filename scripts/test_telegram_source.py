@@ -522,6 +522,60 @@ class TelegramPollingTests(unittest.TestCase):
             '["channel_post","edited_channel_post","message"]',
         )
 
+    def test_fetch_skips_editor_posts_through_resume_boundary_only(self):
+        editor_chat_id = source.DEFAULT_EDITOR_CHAT_ID
+        updates = [
+            {
+                "update_id": 9010,
+                "channel_post": {
+                    "message_id": 353,
+                    "date": 1790360000,
+                    "chat": {"id": int(editor_chat_id)},
+                    "text": "قديمة حتى نقطة الاستئناف",
+                },
+            },
+            {
+                "update_id": 9011,
+                "channel_post": {
+                    "message_id": 354,
+                    "date": 1790360100,
+                    "chat": {"id": int(editor_chat_id)},
+                    "text": "أول منشور بعد نقطة الاستئناف",
+                },
+            },
+            {
+                "update_id": 9012,
+                "channel_post": {
+                    "message_id": 55,
+                    "date": 1790360200,
+                    "chat": {"id": int(CHANNEL_ID)},
+                    "text": "مصدر آخر يبقى دون تغيير",
+                },
+            },
+        ]
+        environment = {
+            "TELEGRAM_SOURCE_BOT_TOKEN": "test-source-token",
+            "TELEGRAM_SOURCE_CHAT_ID": CHANNEL_ID,
+            "TELEGRAM_EDITOR_CHAT_ID": editor_chat_id,
+            "SUPABASE_URL": "https://supabase.example",
+            "SUPABASE_SERVICE_KEY": "test-service-key",
+        }
+        with (
+            mock.patch.dict(os.environ, environment),
+            mock.patch.object(source, "get_last_update_id", return_value=9009),
+            mock.patch.object(source, "_ensure_polling_mode"),
+            mock.patch.object(source, "_verify_source_channel", return_value="test_bot"),
+            mock.patch.object(source, "_telegram_api_call", return_value={"result": updates}),
+        ):
+            items, cursor = source.fetch_telegram_items()
+
+        self.assertEqual(cursor, 9012)
+        self.assertEqual(len(items), 2)
+        self.assertEqual(items[0]["link"], "https://t.me/c/4304574424/354")
+        self.assertTrue(items[0]["_telegram_editor_channel"])
+        self.assertEqual(items[1]["link"], "https://t.me/c/9876543210/55")
+        self.assertFalse(items[1]["_telegram_editor_channel"])
+
     def test_fetch_arms_private_twitter_command_for_forwarded_message(self):
         updates = [
             {

@@ -19,6 +19,7 @@ CURSOR_KEY = "hasad_private_source_channel"
 CURSOR_TABLE = "bot_source_cursors"
 BREAKING_NEWS_TRANSFER_SETTING_KEY = "hasad_editor_breaking_news_enabled"
 DEFAULT_EDITOR_CHAT_ID = "-1004304574424"
+EDITOR_RESUME_AFTER_MESSAGE_ID = 353
 REQUEST_TIMEOUT = 30
 MAX_TELEGRAM_DOWNLOAD_BYTES = 20 * 1024 * 1024
 PENDING_TWITTER_TTL = timedelta(minutes=30)
@@ -858,6 +859,16 @@ def fetch_telegram_items() -> tuple[list[dict[str, Any]], int | None]:
                 consumed_pending_users,
             )
         if item:
+            if item.get("_telegram_editor_channel"):
+                editor_post = update.get("channel_post") or update.get("edited_channel_post") or {}
+                editor_message_id = int(editor_post.get("message_id") or 0)
+                if editor_message_id <= EDITOR_RESUME_AFTER_MESSAGE_ID:
+                    logger.info(
+                        "Skipping editor-channel post at or before resume boundary: message_id=%s boundary=%s.",
+                        editor_message_id,
+                        EDITOR_RESUME_AFTER_MESSAGE_ID,
+                    )
+                    continue
             items.append(item)
     if pending_triggers != initial_pending_triggers:
         _save_pending_twitter_triggers(pending_triggers)
