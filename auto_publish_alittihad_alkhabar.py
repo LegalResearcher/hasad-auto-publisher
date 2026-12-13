@@ -92,6 +92,10 @@ from hasad_news_bot_fixed import (
     HEADLINE_DESIGN_ENABLED,
     update_published_post_cover_image,
     update_published_post_video_url,
+    ProviderTransientError,
+    AllGeminiKeysCoolingDown,
+    RateLimited,
+    DailyQuotaExceeded,
     sb_headers,
     SUPABASE_URL,
     TABLE_NAME,
@@ -479,6 +483,18 @@ SELECTED_FEEDS = {
 #  اليوم = من 00:00 إلى 23:59 بتوقيت اليمن (UTC+3).
 #  أي قسم غير مذكور هنا = بلا حد. للتعديل غيّر الأرقام فقط.
 # ══════════════════════════════════════════════════════════════════════
+# أخطاء Gemini المؤقتة (حد معدّل، مهلة، تهدئة جميع المفاتيح). لا توقف التشغيل كله:
+# يُتخطى الخبر ويبقى مؤهلاً للنشر في التشغيلة التالية.
+GEMINI_OUTAGE_ERRORS = (
+    ProviderTransientError,
+    AllGeminiKeysCoolingDown,
+    RateLimited,
+    DailyQuotaExceeded,
+)
+# بعد هذا العدد من إخفاقات Gemini المتتالية نوقف معالجة بقية الأخبار في هذه
+# التشغيلة بدل الاستمرار في إرهاق المفاتيح (كل خبر يستهلك كل المفاتيح).
+MAX_CONSECUTIVE_GEMINI_FAILURES = 2
+
 DAILY_CATEGORY_LIMITS = {
     TECH_CATEGORY: 2,    # منوعات وتكنولوجيا
     WORLD_CATEGORY: 5,   # أخبار العالم
@@ -815,18 +831,41 @@ def run():
             fail += 1
             telegram_retry_required = True
 
-    for it in new_items:
+    gemini_failures = 0
+    for idx, it in enumerate(new_items):
         base_category = it["category"] or TARGET_CATEGORY
         is_opinion = base_category in NO_REWRITE_CATEGORIES
 
         log.info(f"✍️  إعادة صياغة: {it['title'][:60]}")
-        rewritten = rewrite_article_with_scope(
-            it["title"],
-            it["raw_body"],
-            base_category,
-            video_url=it.get("_telegram_video_url"),
-            telegram_source=bool(it.get("_telegram_source") or it.get("_telegram_media_source")),
-        )
+        try:
+            rewritten = rewrite_article_with_scope(
+                it["title"],
+                it["raw_body"],
+                base_category,
+                video_url=it.get("_telegram_video_url"),
+                telegram_source=bool(it.get("_telegram_source") or it.get("_telegram_media_source")),
+            )
+            gemini_failures = 0
+        except GEMINI_OUTAGE_ERRORS as exc:
+            gemini_failures += 1
+            skipped += 1
+            if it.get("_telegram_source") or it.get("_telegram_media_source"):
+                telegram_retry_required = True
+            log.warning(
+                "⚠️  تعذّرت إعادة صياغة الخبر بسبب Gemini (%s: %s)؛ سيُعاد في التشغيلة القادمة: %s",
+                type(exc).__name__, exc, it["title"][:60],
+            )
+            if gemini_failures >= MAX_CONSECUTIVE_GEMINI_FAILURES:
+                remaining_items = new_items[idx + 1:]
+                if any(r.get("_telegram_source") or r.get("_telegram_media_source") for r in remaining_items):
+                    telegram_retry_required = True
+                log.warning(
+                    "🛑 توقف معالجة بقية الأخبار (%d متبقٍ) بعد %d إخفاقات Gemini متتالية؛ "
+                    "ستُعالج في التشغيلة القادمة.",
+                    len(remaining_items), gemini_failures,
+                )
+                break
+            continue
         if not rewritten:
             if it.get("_telegram_source") or it.get("_telegram_media_source"):
                 telegram_retry_required = True
