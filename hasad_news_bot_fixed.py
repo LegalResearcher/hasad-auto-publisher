@@ -3758,6 +3758,8 @@ def call_with_rotation(prompt_text: str, schema: dict = None) -> str:
     missing: set = set()      # نماذج أعادت 404 في هذا الاستدعاء
     exhausted: set = set()    # مفاتيح بلا نموذج متاح
     last_resort = False
+    sticky: Optional[str] = None  # نبقى على هذا المفتاح للنموذج التالي
+    avoid: set = set()            # مفاتيح فشلت بخطأ مؤقت
 
     while attempts < GEMINI_MAX_ATTEMPTS:
         remaining = deadline - time.monotonic()
@@ -3766,9 +3768,19 @@ def call_with_rotation(prompt_text: str, schema: dict = None) -> str:
 
         claim = None
         if KEY_RUNTIME.enabled:
-            pool = [k for k in all_keys if KEY_RUNTIME.key_id(k) not in exhausted]
+            pool = [
+                k for k in all_keys
+                if (KEY_RUNTIME.key_id(k) == sticky if sticky
+                    else KEY_RUNTIME.key_id(k) not in exhausted | avoid)
+            ]
             claim = KEY_RUNTIME.claim(pool, GEMINI_LEASE_DURATION_SECONDS, "generation") if pool else None
             if claim is None and KEY_RUNTIME.backend_healthy:
+                if sticky:
+                    sticky = None
+                    continue
+                if avoid:
+                    avoid.clear()
+                    continue
                 if exhausted and not last_resort:
                     last_resort = True
                     exhausted.clear()
@@ -3783,6 +3795,7 @@ def call_with_rotation(prompt_text: str, schema: dict = None) -> str:
                 picked = _pick_model(claim["key_id"], failed, missing, last_resort)
                 if picked is None:
                     exhausted.add(claim["key_id"])
+                    sticky = None
                     _release_claim(claim, service_scope="generation")
                     continue
                 _model_stage_idx = MODEL_CASCADE.index(picked)
@@ -3813,11 +3826,20 @@ def call_with_rotation(prompt_text: str, schema: dict = None) -> str:
                 # التهدئة على (المفتاح، النموذج) فقط؛ المفتاح نفسه يبقى متاحاً
                 KEY_RUNTIME.record_model_429(key_id, model)
             _release_claim(claim, status=429, reason="daily_quota" if daily else "rate_limit", service_scope="generation", model=model)
-            log.warning("  🛑 Gemini rate limit؛ الانتقال إلى مفتاح آخر%s", " (حصة يومية)" if daily else "")
-            if claim is None:
-                _advance_legacy_key()
+            log.warning("  🛑 Gemini rate limit على %s%s؛ تجربة النموذج/المفتاح التالي", model, " (حصة يومية)" if daily else "")
+            if claim:
+                sticky = key_id
+            else:
+                # بدون Supabase: النموذج التالي على نفس المفتاح ثم المفتاح التالي
+                rest = [i for i in range(_model_stage_idx + 1, len(MODEL_CASCADE))
+                        if MODEL_CASCADE[i] not in missing]
+                if rest:
+                    _model_stage_idx = rest[0]
+                else:
+                    _advance_legacy_key()
         except KeyForbidden as exc:
             last_error = exc
+            sticky = None
             _release_claim(claim, status=403, cooldown_seconds=GEMINI_AUTH_COOLDOWN_SECONDS, reason="key_auth_failure", service_scope="generation", model=model)
             if claim is None:
                 _advance_legacy_key()
@@ -3826,6 +3848,7 @@ def call_with_rotation(prompt_text: str, schema: dict = None) -> str:
         except ModelUnavailable as exc:
             last_error = exc
             missing.add(model)
+            sticky = key_id if claim else None
             _release_claim(claim, status=404, service_scope="generation", model=model)
             if _model_stage_idx + 1 < len(MODEL_CASCADE):
                 _model_stage_idx += 1
@@ -3833,6 +3856,8 @@ def call_with_rotation(prompt_text: str, schema: dict = None) -> str:
                 _model_stage_idx = 0
         except ProviderTransientError as exc:
             last_error = exc
+            sticky = None
+            avoid.add(key_id)
             _release_claim(claim, service_scope="generation", model=model, error=type(exc).__name__)
             if claim is None:
                 _advance_legacy_key()
@@ -3840,6 +3865,8 @@ def call_with_rotation(prompt_text: str, schema: dict = None) -> str:
                 _model_stage_idx = 0
         except Exception as exc:
             last_error = exc
+            sticky = None
+            avoid.add(key_id)
             _release_claim(claim, service_scope="generation", model=model, error=type(exc).__name__)
             if claim is None:
                 _advance_legacy_key()

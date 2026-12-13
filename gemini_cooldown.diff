@@ -1,0 +1,469 @@
+diff -ruN a/auto_publish_alittihad_alkhabar.py b/auto_publish_alittihad_alkhabar.py
+--- a/auto_publish_alittihad_alkhabar.py	2026-12-13 20:11:08.000000000 +0000
++++ b/auto_publish_alittihad_alkhabar.py	2026-12-13 20:14:14.729681356 +0000
+@@ -2,6 +2,7 @@
+ import os
+ import re
+ import sys
++import time
+ from typing import Optional
+ 
+ # ══════════════════════════════════════════════════════════════════════
+@@ -25,6 +26,7 @@
+ from alalam_breaking_publisher import publish_breaking_news, update_breaking_ticker
+ from hasad_news_bot_fixed import (
+     log,
++    INTER_ARTICLE_DELAY_SECONDS,
+     RSS_MASA_URL,
+     RSS_MASA_CATEGORY,
+     RSS_ALITTIHAD_FULL_URL,
+@@ -832,10 +834,14 @@
+             telegram_retry_required = True
+ 
+     gemini_failures = 0
++    delay_before_next = False
+     for idx, it in enumerate(new_items):
+         base_category = it["category"] or TARGET_CATEGORY
+         is_opinion = base_category in NO_REWRITE_CATEGORIES
+ 
++        if delay_before_next:
++            time.sleep(INTER_ARTICLE_DELAY_SECONDS)
++            delay_before_next = False
+         log.info(f"✍️  إعادة صياغة: {it['title'][:60]}")
+         try:
+             rewritten = rewrite_article_with_scope(
+@@ -956,6 +962,7 @@
+         post_id = sb_insert(record)
+         if post_id:
+             ok += 1
++            delay_before_next = True
+             log_published_title(
+                 record["title"],
+                 record["created_at"],
+diff -ruN a/gemini_key_runtime.py b/gemini_key_runtime.py
+--- a/gemini_key_runtime.py	2026-12-13 20:11:08.000000000 +0000
++++ b/gemini_key_runtime.py	2026-12-13 20:14:14.723641447 +0000
+@@ -16,6 +16,8 @@
+ 
+ MIN_LEASE_SECONDS = 30
+ MAX_LEASE_SECONDS = 300
++MODEL_429_COOLDOWN_THRESHOLD = 1
++MODEL_COOLDOWN_SECONDS = 180 * 60
+ 
+ 
+ class GeminiKeyRuntime:
+@@ -115,6 +117,41 @@
+             log.warning("Could not persist Gemini key result; lease will expire naturally (%s)", self.last_error)
+             return False
+ 
++    # secret_name = key_id (SHA-256). Failures here never stop publishing.
++    def model_cooldowns(self, secret_name: str) -> dict[str, str]:
++        """{model_name: cooldown_until} still active (database clock)."""
++        try:
++            rows = self._rpc("get_gemini_model_cooldowns", {"p_secret_name": secret_name}) or []
++            return {r["model_name"]: r["cooldown_until"] for r in rows}
++        except Exception as exc:
++            log.warning("Gemini model cooldown read failed (%s)", type(exc).__name__)
++            return {}
++
++    def record_model_429(self, secret_name: str, model_name: str) -> None:
++        try:
++            rows = self._rpc("record_gemini_model_429", {
++                "p_secret_name": secret_name,
++                "p_model_name": model_name,
++                "p_threshold": MODEL_429_COOLDOWN_THRESHOLD,
++                "p_cooldown_seconds": MODEL_COOLDOWN_SECONDS,
++            })
++            if rows and rows[0].get("cooldown_until"):
++                log.warning(
++                    "Gemini 429 secret_name=%s model_name=%s: cooldown %d min, moving to next model/key",
++                    secret_name[:12], model_name, MODEL_COOLDOWN_SECONDS // 60,
++                )
++        except Exception as exc:
++            log.warning("Gemini 429 record failed secret_name=%s model_name=%s (%s)",
++                        secret_name[:12], model_name, type(exc).__name__)
++
++    def record_model_success(self, secret_name: str, model_name: str) -> None:
++        try:
++            self._rpc("record_gemini_model_success",
++                      {"p_secret_name": secret_name, "p_model_name": model_name})
++        except Exception as exc:
++            log.warning("Gemini success record failed secret_name=%s model_name=%s (%s)",
++                        secret_name[:12], model_name, type(exc).__name__)
++
+     @staticmethod
+     def utc_now() -> str:
+         return datetime.now(timezone.utc).isoformat()
+diff -ruN a/hasad_news_bot_fixed.py b/hasad_news_bot_fixed.py
+--- a/hasad_news_bot_fixed.py	2026-12-13 20:11:08.000000000 +0000
++++ b/hasad_news_bot_fixed.py	2026-12-13 20:14:14.726668478 +0000
+@@ -235,9 +235,8 @@
+ GEMINI_MAX_ATTEMPTS = 15
+ GEMINI_PROCESSING_MARGIN_SECONDS = 2.0
+ GEMINI_MIN_REQUEST_TIMEOUT_SECONDS = 5.0
+-GEMINI_COOLDOWN_SECONDS = 60
+-GEMINI_DAILY_COOLDOWN_SECONDS = 6 * 60 * 60
+ GEMINI_AUTH_COOLDOWN_SECONDS = 24 * 60 * 60
++INTER_ARTICLE_DELAY_SECONDS = 10  # فاصل بعد كل خبر منشور وقبل صياغة التالي
+ 
+ SUPABASE_IMAGE_BUCKET = "post-images"
+ IMAGE_MAX_DIMENSION = 1200
+@@ -844,12 +843,14 @@
+         "taskType": "SEMANTIC_SIMILARITY",
+     }
+ 
++    cooled_ids: set[str] = set()  # keys whose embedding model is cooling down
+     for _ in range(len(GEMINI_API_KEYS)):
+         claim = None
+         key = GEMINI_API_KEYS[_embedding_key_idx % len(GEMINI_API_KEYS)]
+         key_id = KEY_RUNTIME.key_id(key)
+         if KEY_RUNTIME.enabled:
+-            claim = KEY_RUNTIME.claim(GEMINI_API_KEYS, GEMINI_LEASE_DURATION_SECONDS, "embedding")
++            pool = [k for k in GEMINI_API_KEYS if KEY_RUNTIME.key_id(k) not in cooled_ids]
++            claim = KEY_RUNTIME.claim(pool, GEMINI_LEASE_DURATION_SECONDS, "embedding") if pool else None
+             if claim is None and KEY_RUNTIME.backend_healthy:
+                 log.warning("  ⚠️  جميع مفاتيح Gemini للتضمين في تهدئة أو محجوزة")
+                 return None
+@@ -859,12 +860,18 @@
+                 if not key:
+                     KEY_RUNTIME.release(claim["key_id"], claim["lease_token"], service_scope="embedding", reason="key_mapping_missing")
+                     return None
++                if EMBEDDING_MODEL in KEY_RUNTIME.model_cooldowns(claim["key_id"]):
++                    cooled_ids.add(claim["key_id"])
++                    KEY_RUNTIME.release(claim["key_id"], claim["lease_token"], service_scope="embedding")
++                    continue
+         try:
+             RATE_LIMITER.wait()
+             resp = requests.post(EMBEDDING_URL, params={"key": key}, json=body, timeout=GEMINI_HTTP_TIMEOUT_SECONDS)
+             if resp.status_code == 429:
+                 if claim:
+-                    KEY_RUNTIME.release(claim["key_id"], claim["lease_token"], status=429, cooldown_seconds=GEMINI_COOLDOWN_SECONDS, reason="rate_limit", service_scope="embedding", model=EMBEDDING_MODEL)
++                    KEY_RUNTIME.record_model_429(claim["key_id"], EMBEDDING_MODEL)
++                    cooled_ids.add(claim["key_id"])
++                    KEY_RUNTIME.release(claim["key_id"], claim["lease_token"], status=429, service_scope="embedding", model=EMBEDDING_MODEL)
+                 _embedding_key_idx += 1
+                 continue
+             if resp.status_code in (401, 403):
+@@ -879,6 +886,7 @@
+                     KEY_RUNTIME.release(claim["key_id"], claim["lease_token"], status=200, service_scope="embedding", model=EMBEDDING_MODEL)
+                 return None
+             if claim:
++                KEY_RUNTIME.record_model_success(claim["key_id"], EMBEDDING_MODEL)
+                 KEY_RUNTIME.release(claim["key_id"], claim["lease_token"], success=True, status=200, service_scope="embedding", model=EMBEDDING_MODEL)
+             return values[:EMBEDDING_DIM]
+         except requests.RequestException as e:
+@@ -3726,6 +3734,18 @@
+     _model_stage_idx = 0
+ 
+ 
++def _pick_model(key_id: str, failed: set, missing: set, last_resort: bool) -> Optional[str]:
++    """أول نموذج غير مهدّأ لهذا المفتاح؛ المهدّأ لا يُستخدم إلا كملاذ أخير."""
++    usable = [m for m in MODEL_CASCADE if m not in missing and (key_id, m) not in failed]
++    if not usable:
++        return None
++    cooling = KEY_RUNTIME.model_cooldowns(key_id)
++    healthy = [m for m in usable if m not in cooling]
++    if healthy:
++        return healthy[0]
++    return min(usable, key=lambda m: cooling[m]) if last_resort else None
++
++
+ def call_with_rotation(prompt_text: str, schema: dict = None) -> str:
+     global _current_group_idx, _current_key_idx, _model_stage_idx
+     if not KEY_GROUPS:
+@@ -3734,6 +3754,10 @@
+     deadline = time.monotonic() + GEMINI_TOTAL_BUDGET_SECONDS
+     attempts = 0
+     last_error: Optional[Exception] = None
++    failed: set = set()       # (key_id, model) أعاد 429 في هذا الاستدعاء
++    missing: set = set()      # نماذج أعادت 404 في هذا الاستدعاء
++    exhausted: set = set()    # مفاتيح بلا نموذج متاح
++    last_resort = False
+ 
+     while attempts < GEMINI_MAX_ATTEMPTS:
+         remaining = deadline - time.monotonic()
+@@ -3742,12 +3766,26 @@
+ 
+         claim = None
+         if KEY_RUNTIME.enabled:
+-            claim = KEY_RUNTIME.claim(all_keys, GEMINI_LEASE_DURATION_SECONDS, "generation")
++            pool = [k for k in all_keys if KEY_RUNTIME.key_id(k) not in exhausted]
++            claim = KEY_RUNTIME.claim(pool, GEMINI_LEASE_DURATION_SECONDS, "generation") if pool else None
+             if claim is None and KEY_RUNTIME.backend_healthy:
++                if exhausted and not last_resort:
++                    last_resort = True
++                    exhausted.clear()
++                    continue
++                if last_error:
++                    break
+                 raise AllGeminiKeysCoolingDown("جميع مفاتيح Gemini في تهدئة أو محجوزة")
+             if claim is not None and not _set_current_key_by_id(claim["key_id"]):
+                 _release_claim(claim, service_scope="generation", reason="key_mapping_missing")
+                 raise RuntimeError("تعذر مطابقة مفتاح Gemini المحجوز")
++            if claim is not None:
++                picked = _pick_model(claim["key_id"], failed, missing, last_resort)
++                if picked is None:
++                    exhausted.add(claim["key_id"])
++                    _release_claim(claim, service_scope="generation")
++                    continue
++                _model_stage_idx = MODEL_CASCADE.index(picked)
+ 
+         remaining = deadline - time.monotonic()
+         if remaining <= GEMINI_PROCESSING_MARGIN_SECONDS + GEMINI_MIN_REQUEST_TIMEOUT_SECONDS:
+@@ -3763,18 +3801,21 @@
+         key_id = claim["key_id"] if claim else KEY_RUNTIME.key_id(current_key())
+         try:
+             result = call_gemini(prompt_text, schema, timeout_seconds=request_timeout)
++            if claim:
++                KEY_RUNTIME.record_model_success(key_id, model)
+             _release_claim(claim, success=True, status=200, service_scope="generation", model=model)
+             return result
+         except (RateLimited, DailyQuotaExceeded) as exc:
+             last_error = exc
+             daily = isinstance(exc, DailyQuotaExceeded) or bool(getattr(exc, "daily", False))
+-            cooldown = GEMINI_DAILY_COOLDOWN_SECONDS if daily else GEMINI_COOLDOWN_SECONDS
+-            _release_claim(claim, status=429, cooldown_seconds=cooldown, reason="daily_quota" if daily else "rate_limit", service_scope="generation", model=model)
++            failed.add((key_id, model))
++            if claim:
++                # التهدئة على (المفتاح، النموذج) فقط؛ المفتاح نفسه يبقى متاحاً
++                KEY_RUNTIME.record_model_429(key_id, model)
++            _release_claim(claim, status=429, reason="daily_quota" if daily else "rate_limit", service_scope="generation", model=model)
+             log.warning("  🛑 Gemini rate limit؛ الانتقال إلى مفتاح آخر%s", " (حصة يومية)" if daily else "")
+             if claim is None:
+                 _advance_legacy_key()
+-            else:
+-                _model_stage_idx = 0
+         except KeyForbidden as exc:
+             last_error = exc
+             _release_claim(claim, status=403, cooldown_seconds=GEMINI_AUTH_COOLDOWN_SECONDS, reason="key_auth_failure", service_scope="generation", model=model)
+@@ -3784,6 +3825,7 @@
+                 _model_stage_idx = 0
+         except ModelUnavailable as exc:
+             last_error = exc
++            missing.add(model)
+             _release_claim(claim, status=404, service_scope="generation", model=model)
+             if _model_stage_idx + 1 < len(MODEL_CASCADE):
+                 _model_stage_idx += 1
+@@ -4093,6 +4135,7 @@
+     if interval_minutes:
+         schedule_cursor += timedelta(minutes=interval_minutes)
+ 
++    delay_before_next = False
+     for idx, it in enumerate(new_items, start=1):
+         if idx in excluded_indices:
+             excluded_count += 1
+@@ -4101,6 +4144,10 @@
+             session_skipped_count += 1
+             continue
+ 
++        if delay_before_next:
++            time.sleep(INTER_ARTICLE_DELAY_SECONDS)
++            delay_before_next = False
++
+         is_opinion = it["category"] in NO_REWRITE_CATEGORIES
+         post_category = overrides.get(idx) or (it["category"] if auto_mode else category_name)
+ 
+@@ -4182,6 +4229,7 @@
+         post_id = sb_insert(record)
+         if post_id:
+             ok += 1
++            delay_before_next = gemini_mode != "3"
+             log_published_title(record["title"], record["created_at"])
+             if not interval_minutes:
+                 seed_views(post_id)
+diff -ruN a/scripts/test_gemini_model_cooldown.py b/scripts/test_gemini_model_cooldown.py
+--- a/scripts/test_gemini_model_cooldown.py	1970-01-01 00:00:00.000000000 +0000
++++ b/scripts/test_gemini_model_cooldown.py	2026-12-13 20:14:14.735658895 +0000
+@@ -0,0 +1,110 @@
++import importlib.util
++import sys
++import unittest
++from pathlib import Path
++from unittest import mock
++
++ROOT = Path(__file__).resolve().parents[1]
++sys.path.insert(0, str(ROOT))
++SPEC = importlib.util.spec_from_file_location("bot", ROOT / "hasad_news_bot_fixed.py")
++bot = importlib.util.module_from_spec(SPEC)
++SPEC.loader.exec_module(bot)
++from gemini_key_runtime import GeminiKeyRuntime
++
++
++class FakeRuntime(GeminiKeyRuntime):
++    """In-memory stand-in for the Supabase RPCs."""
++
++    def __init__(self, broken=False):
++        super().__init__("http://x", "k")
++        self.cooling, self.key_cooled, self.leases, self.broken = {}, set(), {}, broken
++
++    def _rpc(self, name, p):
++        if name == "claim_gemini_key":
++            for k in p["p_key_ids"]:
++                if k not in self.key_cooled and k not in self.leases:
++                    self.leases[k] = "t"
++                    return [{"key_id": k, "lease_token": "t"}]
++            return []
++        if name == "release_gemini_key":
++            assert self.leases.pop(p["p_key_id"]) == p["p_lease_token"]
++            if p["p_cooldown_seconds"]:
++                self.key_cooled.add(p["p_key_id"])
++            return True
++        if self.broken:
++            raise RuntimeError("table down")
++        key = p["p_secret_name"]
++        if name == "get_gemini_model_cooldowns":
++            return [{"model_name": m, "cooldown_until": t} for (k, m), t in self.cooling.items() if k == key]
++        if name == "record_gemini_model_429":
++            self.cooling[(key, p["p_model_name"])] = "z"
++            return [{"cooldown_until": "z"}]
++        self.cooling.pop((key, p["p_model_name"]), None)
++
++
++KID = GeminiKeyRuntime.key_id
++
++
++class CooldownTests(unittest.TestCase):
++    def run_calls(self, runtime, outcomes, keys=("a", "b")):
++        seen = []
++
++        def fake(prompt, schema=None, timeout_seconds=None):
++            pair = (bot.current_key(), bot.current_model())
++            seen.append(pair)
++            exc = outcomes(pair)
++            if exc:
++                raise exc
++            return "ok"
++
++        with mock.patch.multiple(bot, KEY_RUNTIME=runtime, KEY_GROUPS=[list(keys)],
++                                 MODEL_CASCADE=["m1", "m2"], call_gemini=fake,
++                                 _current_group_idx=0, _current_key_idx=0, _model_stage_idx=0):
++            try:
++                result = bot.call_with_rotation("p")
++            except Exception as exc:
++                result = exc
++        self.assertEqual(runtime.leases, {}, "lease leaked")
++        return result, seen
++
++    def test_429_cools_only_that_pair(self):
++        rt = FakeRuntime()
++        result, seen = self.run_calls(rt, lambda p: bot.RateLimited() if p == ("a", "m1") else None)
++        self.assertEqual(result, "ok")
++        self.assertEqual(set(rt.cooling), {(KID("a"), "m1")})
++        self.assertFalse(rt.key_cooled)
++        self.assertEqual(seen, [("a", "m1"), ("a", "m2")])
++
++    def test_cooled_key_skipped_while_another_has_healthy_model(self):
++        rt = FakeRuntime()
++        rt.cooling = {(KID("a"), "m1"): "z", (KID("a"), "m2"): "z"}
++        result, seen = self.run_calls(rt, lambda p: None)
++        self.assertEqual(seen, [("b", "m1")])
++
++    def test_last_resort_when_everything_cooled(self):
++        rt = FakeRuntime()
++        rt.cooling = {(KID(k), m): t for k in "ab" for m, t in (("m1", "2"), ("m2", "1"))}
++        result, seen = self.run_calls(rt, lambda p: None)
++        self.assertEqual((result, seen), ("ok", [("a", "m2")]))
++        self.assertNotIn((KID("a"), "m2"), rt.cooling)
++
++    def test_all_429_tries_each_pair_once_and_raises(self):
++        result, seen = self.run_calls(FakeRuntime(), lambda p: bot.RateLimited())
++        self.assertIsInstance(result, bot.RateLimited)
++        self.assertEqual(len(seen), len(set(seen)))
++        self.assertEqual(len(seen), 4)
++
++    def test_403_still_cools_whole_key(self):
++        rt = FakeRuntime()
++        result, seen = self.run_calls(rt, lambda p: bot.KeyForbidden() if p[0] == "a" else None)
++        self.assertEqual(rt.key_cooled, {KID("a")})
++        self.assertEqual(seen, [("a", "m1"), ("b", "m1")])
++
++    def test_model_table_failure_does_not_stop_publishing(self):
++        result, _ = self.run_calls(FakeRuntime(broken=True),
++                                   lambda p: bot.RateLimited() if p[1] == "m1" else None)
++        self.assertEqual(result, "ok")
++
++
++if __name__ == "__main__":
++    unittest.main()
+diff -ruN a/supabase/migrations/20261213210000_gemini_key_model_runtime.sql b/supabase/migrations/20261213210000_gemini_key_model_runtime.sql
+--- a/supabase/migrations/20261213210000_gemini_key_model_runtime.sql	1970-01-01 00:00:00.000000000 +0000
++++ b/supabase/migrations/20261213210000_gemini_key_model_runtime.sql	2026-12-13 20:14:14.732696436 +0000
+@@ -0,0 +1,78 @@
++-- Per (key, model) 429 cooldown. secret_name holds gemini_key_runtime.key_id.
++
++create table if not exists public.gemini_key_model_runtime (
++  secret_name     text not null,  -- same value as gemini_key_runtime.key_id
++  model_name      text not null,
++  consecutive_429 integer not null default 0 check (consecutive_429 >= 0),
++  cooldown_until  timestamptz null,
++  cooldown_reason text null,
++  last_used_at    timestamptz null,
++  updated_at      timestamptz not null default clock_timestamp(),
++  primary key (secret_name, model_name)
++);
++
++-- clock_timestamp() is volatile: it cannot be used in an index predicate,
++-- so the comparison happens in the query.
++create index if not exists gemini_key_model_runtime_cooldown_idx
++  on public.gemini_key_model_runtime (secret_name, model_name, cooldown_until);
++
++alter table public.gemini_key_model_runtime enable row level security;
++revoke all on public.gemini_key_model_runtime from public, anon, authenticated;
++grant select, insert, update on public.gemini_key_model_runtime to service_role;
++
++create or replace function public.get_gemini_model_cooldowns(p_secret_name text)
++returns table(model_name text, cooldown_until timestamptz)
++language sql volatile security invoker set search_path = pg_catalog, public
++as $$
++  select r.model_name, r.cooldown_until
++  from public.gemini_key_model_runtime r
++  where r.secret_name = p_secret_name
++    and r.cooldown_until > clock_timestamp();
++$$;
++
++create or replace function public.record_gemini_model_429(
++  p_secret_name text, p_model_name text,
++  p_threshold integer default 1, p_cooldown_seconds integer default 10800)
++returns table(consecutive_429 integer, cooldown_until timestamptz)
++language sql volatile security invoker set search_path = pg_catalog, public
++as $$
++  insert into public.gemini_key_model_runtime as r
++    (secret_name, model_name, consecutive_429, cooldown_until, cooldown_reason,
++     last_used_at, updated_at)
++  values (p_secret_name, p_model_name, 1,
++    case when p_threshold <= 1
++      then clock_timestamp() + make_interval(secs => p_cooldown_seconds) end,
++    case when p_threshold <= 1 then 'http_429' end,
++    clock_timestamp(), clock_timestamp())
++  on conflict (secret_name, model_name) do update set
++    consecutive_429 = r.consecutive_429 + 1,
++    cooldown_until = case when r.consecutive_429 + 1 >= p_threshold
++      then clock_timestamp() + make_interval(secs => p_cooldown_seconds)
++      else r.cooldown_until end,
++    cooldown_reason = case when r.consecutive_429 + 1 >= p_threshold
++      then 'http_429' else r.cooldown_reason end,
++    last_used_at = clock_timestamp(),
++    updated_at = clock_timestamp()
++  returning r.consecutive_429, r.cooldown_until;
++$$;
++
++create or replace function public.record_gemini_model_success(
++  p_secret_name text, p_model_name text)
++returns void
++language sql volatile security invoker set search_path = pg_catalog, public
++as $$
++  insert into public.gemini_key_model_runtime
++    (secret_name, model_name, last_used_at, updated_at)
++  values (p_secret_name, p_model_name, clock_timestamp(), clock_timestamp())
++  on conflict (secret_name, model_name) do update set
++    consecutive_429 = 0, cooldown_until = null, cooldown_reason = null,
++    last_used_at = clock_timestamp(), updated_at = clock_timestamp();
++$$;
++
++revoke all on function public.get_gemini_model_cooldowns(text) from public, anon, authenticated;
++revoke all on function public.record_gemini_model_429(text,text,integer,integer) from public, anon, authenticated;
++revoke all on function public.record_gemini_model_success(text,text) from public, anon, authenticated;
++grant execute on function public.get_gemini_model_cooldowns(text) to service_role;
++grant execute on function public.record_gemini_model_429(text,text,integer,integer) to service_role;
++grant execute on function public.record_gemini_model_success(text,text) to service_role;
++
