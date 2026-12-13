@@ -16,6 +16,8 @@ log = logging.getLogger(__name__)
 
 MIN_LEASE_SECONDS = 30
 MAX_LEASE_SECONDS = 300
+MODEL_429_COOLDOWN_THRESHOLD = 1
+MODEL_COOLDOWN_SECONDS = 180 * 60
 
 
 class GeminiKeyRuntime:
@@ -114,6 +116,41 @@ class GeminiKeyRuntime:
             self.last_error = type(exc).__name__
             log.warning("Could not persist Gemini key result; lease will expire naturally (%s)", self.last_error)
             return False
+
+    # secret_name = key_id (SHA-256). Failures here never stop publishing.
+    def model_cooldowns(self, secret_name: str) -> dict[str, str]:
+        """{model_name: cooldown_until} still active (database clock)."""
+        try:
+            rows = self._rpc("get_gemini_model_cooldowns", {"p_secret_name": secret_name}) or []
+            return {r["model_name"]: r["cooldown_until"] for r in rows}
+        except Exception as exc:
+            log.warning("Gemini model cooldown read failed (%s)", type(exc).__name__)
+            return {}
+
+    def record_model_429(self, secret_name: str, model_name: str) -> None:
+        try:
+            rows = self._rpc("record_gemini_model_429", {
+                "p_secret_name": secret_name,
+                "p_model_name": model_name,
+                "p_threshold": MODEL_429_COOLDOWN_THRESHOLD,
+                "p_cooldown_seconds": MODEL_COOLDOWN_SECONDS,
+            })
+            if rows and rows[0].get("cooldown_until"):
+                log.warning(
+                    "Gemini 429 secret_name=%s model_name=%s: cooldown %d min, moving to next model/key",
+                    secret_name[:12], model_name, MODEL_COOLDOWN_SECONDS // 60,
+                )
+        except Exception as exc:
+            log.warning("Gemini 429 record failed secret_name=%s model_name=%s (%s)",
+                        secret_name[:12], model_name, type(exc).__name__)
+
+    def record_model_success(self, secret_name: str, model_name: str) -> None:
+        try:
+            self._rpc("record_gemini_model_success",
+                      {"p_secret_name": secret_name, "p_model_name": model_name})
+        except Exception as exc:
+            log.warning("Gemini success record failed secret_name=%s model_name=%s (%s)",
+                        secret_name[:12], model_name, type(exc).__name__)
 
     @staticmethod
     def utc_now() -> str:

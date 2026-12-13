@@ -2,6 +2,7 @@ import fcntl
 import os
 import re
 import sys
+import time
 from typing import Optional
 
 # ══════════════════════════════════════════════════════════════════════
@@ -25,6 +26,7 @@ sys.path.insert(0, _SCRIPT_DIR)
 from alalam_breaking_publisher import publish_breaking_news, update_breaking_ticker
 from hasad_news_bot_fixed import (
     log,
+    INTER_ARTICLE_DELAY_SECONDS,
     RSS_MASA_URL,
     RSS_MASA_CATEGORY,
     RSS_ALITTIHAD_FULL_URL,
@@ -832,10 +834,14 @@ def run():
             telegram_retry_required = True
 
     gemini_failures = 0
+    delay_before_next = False
     for idx, it in enumerate(new_items):
         base_category = it["category"] or TARGET_CATEGORY
         is_opinion = base_category in NO_REWRITE_CATEGORIES
 
+        if delay_before_next:
+            time.sleep(INTER_ARTICLE_DELAY_SECONDS)
+            delay_before_next = False
         log.info(f"✍️  إعادة صياغة: {it['title'][:60]}")
         try:
             rewritten = rewrite_article_with_scope(
@@ -956,6 +962,7 @@ def run():
         post_id = sb_insert(record)
         if post_id:
             ok += 1
+            delay_before_next = True
             log_published_title(
                 record["title"],
                 record["created_at"],

@@ -235,9 +235,8 @@ GEMINI_TOTAL_BUDGET_SECONDS = 90
 GEMINI_MAX_ATTEMPTS = 15
 GEMINI_PROCESSING_MARGIN_SECONDS = 2.0
 GEMINI_MIN_REQUEST_TIMEOUT_SECONDS = 5.0
-GEMINI_COOLDOWN_SECONDS = 60
-GEMINI_DAILY_COOLDOWN_SECONDS = 6 * 60 * 60
 GEMINI_AUTH_COOLDOWN_SECONDS = 24 * 60 * 60
+INTER_ARTICLE_DELAY_SECONDS = 10  # فاصل بعد كل خبر منشور وقبل صياغة التالي
 
 SUPABASE_IMAGE_BUCKET = "post-images"
 IMAGE_MAX_DIMENSION = 1200
@@ -844,12 +843,14 @@ def get_title_embedding(title: str) -> Optional[list[float]]:
         "taskType": "SEMANTIC_SIMILARITY",
     }
 
+    cooled_ids: set[str] = set()  # keys whose embedding model is cooling down
     for _ in range(len(GEMINI_API_KEYS)):
         claim = None
         key = GEMINI_API_KEYS[_embedding_key_idx % len(GEMINI_API_KEYS)]
         key_id = KEY_RUNTIME.key_id(key)
         if KEY_RUNTIME.enabled:
-            claim = KEY_RUNTIME.claim(GEMINI_API_KEYS, GEMINI_LEASE_DURATION_SECONDS, "embedding")
+            pool = [k for k in GEMINI_API_KEYS if KEY_RUNTIME.key_id(k) not in cooled_ids]
+            claim = KEY_RUNTIME.claim(pool, GEMINI_LEASE_DURATION_SECONDS, "embedding") if pool else None
             if claim is None and KEY_RUNTIME.backend_healthy:
                 log.warning("  ⚠️  جميع مفاتيح Gemini للتضمين في تهدئة أو محجوزة")
                 return None
@@ -859,12 +860,18 @@ def get_title_embedding(title: str) -> Optional[list[float]]:
                 if not key:
                     KEY_RUNTIME.release(claim["key_id"], claim["lease_token"], service_scope="embedding", reason="key_mapping_missing")
                     return None
+                if EMBEDDING_MODEL in KEY_RUNTIME.model_cooldowns(claim["key_id"]):
+                    cooled_ids.add(claim["key_id"])
+                    KEY_RUNTIME.release(claim["key_id"], claim["lease_token"], service_scope="embedding")
+                    continue
         try:
             RATE_LIMITER.wait()
             resp = requests.post(EMBEDDING_URL, params={"key": key}, json=body, timeout=GEMINI_HTTP_TIMEOUT_SECONDS)
             if resp.status_code == 429:
                 if claim:
-                    KEY_RUNTIME.release(claim["key_id"], claim["lease_token"], status=429, cooldown_seconds=GEMINI_COOLDOWN_SECONDS, reason="rate_limit", service_scope="embedding", model=EMBEDDING_MODEL)
+                    KEY_RUNTIME.record_model_429(claim["key_id"], EMBEDDING_MODEL)
+                    cooled_ids.add(claim["key_id"])
+                    KEY_RUNTIME.release(claim["key_id"], claim["lease_token"], status=429, service_scope="embedding", model=EMBEDDING_MODEL)
                 _embedding_key_idx += 1
                 continue
             if resp.status_code in (401, 403):
@@ -879,6 +886,7 @@ def get_title_embedding(title: str) -> Optional[list[float]]:
                     KEY_RUNTIME.release(claim["key_id"], claim["lease_token"], status=200, service_scope="embedding", model=EMBEDDING_MODEL)
                 return None
             if claim:
+                KEY_RUNTIME.record_model_success(claim["key_id"], EMBEDDING_MODEL)
                 KEY_RUNTIME.release(claim["key_id"], claim["lease_token"], success=True, status=200, service_scope="embedding", model=EMBEDDING_MODEL)
             return values[:EMBEDDING_DIM]
         except requests.RequestException as e:
@@ -3726,6 +3734,18 @@ def _advance_legacy_key() -> None:
     _model_stage_idx = 0
 
 
+def _pick_model(key_id: str, failed: set, missing: set, last_resort: bool) -> Optional[str]:
+    """أول نموذج غير مهدّأ لهذا المفتاح؛ المهدّأ لا يُستخدم إلا كملاذ أخير."""
+    usable = [m for m in MODEL_CASCADE if m not in missing and (key_id, m) not in failed]
+    if not usable:
+        return None
+    cooling = KEY_RUNTIME.model_cooldowns(key_id)
+    healthy = [m for m in usable if m not in cooling]
+    if healthy:
+        return healthy[0]
+    return min(usable, key=lambda m: cooling[m]) if last_resort else None
+
+
 def call_with_rotation(prompt_text: str, schema: dict = None) -> str:
     global _current_group_idx, _current_key_idx, _model_stage_idx
     if not KEY_GROUPS:
@@ -3734,6 +3754,10 @@ def call_with_rotation(prompt_text: str, schema: dict = None) -> str:
     deadline = time.monotonic() + GEMINI_TOTAL_BUDGET_SECONDS
     attempts = 0
     last_error: Optional[Exception] = None
+    failed: set = set()       # (key_id, model) أعاد 429 في هذا الاستدعاء
+    missing: set = set()      # نماذج أعادت 404 في هذا الاستدعاء
+    exhausted: set = set()    # مفاتيح بلا نموذج متاح
+    last_resort = False
 
     while attempts < GEMINI_MAX_ATTEMPTS:
         remaining = deadline - time.monotonic()
@@ -3742,12 +3766,26 @@ def call_with_rotation(prompt_text: str, schema: dict = None) -> str:
 
         claim = None
         if KEY_RUNTIME.enabled:
-            claim = KEY_RUNTIME.claim(all_keys, GEMINI_LEASE_DURATION_SECONDS, "generation")
+            pool = [k for k in all_keys if KEY_RUNTIME.key_id(k) not in exhausted]
+            claim = KEY_RUNTIME.claim(pool, GEMINI_LEASE_DURATION_SECONDS, "generation") if pool else None
             if claim is None and KEY_RUNTIME.backend_healthy:
+                if exhausted and not last_resort:
+                    last_resort = True
+                    exhausted.clear()
+                    continue
+                if last_error:
+                    break
                 raise AllGeminiKeysCoolingDown("جميع مفاتيح Gemini في تهدئة أو محجوزة")
             if claim is not None and not _set_current_key_by_id(claim["key_id"]):
                 _release_claim(claim, service_scope="generation", reason="key_mapping_missing")
                 raise RuntimeError("تعذر مطابقة مفتاح Gemini المحجوز")
+            if claim is not None:
+                picked = _pick_model(claim["key_id"], failed, missing, last_resort)
+                if picked is None:
+                    exhausted.add(claim["key_id"])
+                    _release_claim(claim, service_scope="generation")
+                    continue
+                _model_stage_idx = MODEL_CASCADE.index(picked)
 
         remaining = deadline - time.monotonic()
         if remaining <= GEMINI_PROCESSING_MARGIN_SECONDS + GEMINI_MIN_REQUEST_TIMEOUT_SECONDS:
@@ -3763,18 +3801,21 @@ def call_with_rotation(prompt_text: str, schema: dict = None) -> str:
         key_id = claim["key_id"] if claim else KEY_RUNTIME.key_id(current_key())
         try:
             result = call_gemini(prompt_text, schema, timeout_seconds=request_timeout)
+            if claim:
+                KEY_RUNTIME.record_model_success(key_id, model)
             _release_claim(claim, success=True, status=200, service_scope="generation", model=model)
             return result
         except (RateLimited, DailyQuotaExceeded) as exc:
             last_error = exc
             daily = isinstance(exc, DailyQuotaExceeded) or bool(getattr(exc, "daily", False))
-            cooldown = GEMINI_DAILY_COOLDOWN_SECONDS if daily else GEMINI_COOLDOWN_SECONDS
-            _release_claim(claim, status=429, cooldown_seconds=cooldown, reason="daily_quota" if daily else "rate_limit", service_scope="generation", model=model)
+            failed.add((key_id, model))
+            if claim:
+                # التهدئة على (المفتاح، النموذج) فقط؛ المفتاح نفسه يبقى متاحاً
+                KEY_RUNTIME.record_model_429(key_id, model)
+            _release_claim(claim, status=429, reason="daily_quota" if daily else "rate_limit", service_scope="generation", model=model)
             log.warning("  🛑 Gemini rate limit؛ الانتقال إلى مفتاح آخر%s", " (حصة يومية)" if daily else "")
             if claim is None:
                 _advance_legacy_key()
-            else:
-                _model_stage_idx = 0
         except KeyForbidden as exc:
             last_error = exc
             _release_claim(claim, status=403, cooldown_seconds=GEMINI_AUTH_COOLDOWN_SECONDS, reason="key_auth_failure", service_scope="generation", model=model)
@@ -3784,6 +3825,7 @@ def call_with_rotation(prompt_text: str, schema: dict = None) -> str:
                 _model_stage_idx = 0
         except ModelUnavailable as exc:
             last_error = exc
+            missing.add(model)
             _release_claim(claim, status=404, service_scope="generation", model=model)
             if _model_stage_idx + 1 < len(MODEL_CASCADE):
                 _model_stage_idx += 1
@@ -4093,6 +4135,7 @@ def main():
     if interval_minutes:
         schedule_cursor += timedelta(minutes=interval_minutes)
 
+    delay_before_next = False
     for idx, it in enumerate(new_items, start=1):
         if idx in excluded_indices:
             excluded_count += 1
@@ -4100,6 +4143,10 @@ def main():
         if idx in session_skip_indices:
             session_skipped_count += 1
             continue
+
+        if delay_before_next:
+            time.sleep(INTER_ARTICLE_DELAY_SECONDS)
+            delay_before_next = False
 
         is_opinion = it["category"] in NO_REWRITE_CATEGORIES
         post_category = overrides.get(idx) or (it["category"] if auto_mode else category_name)
@@ -4182,6 +4229,7 @@ def main():
         post_id = sb_insert(record)
         if post_id:
             ok += 1
+            delay_before_next = gemini_mode != "3"
             log_published_title(record["title"], record["created_at"])
             if not interval_minutes:
                 seed_views(post_id)
