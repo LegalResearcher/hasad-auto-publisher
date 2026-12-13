@@ -40,6 +40,8 @@ from urllib.parse import quote as _urlquote
 import requests
 from bs4 import BeautifulSoup, Tag
 
+from gemini_key_runtime import GeminiKeyRuntime
+
 # ══════════════════════════════════════════════════════════════════════
 #  ⚡ تحسينات أداء اختيارية لكشف التكرار: rapidfuzz (تشابه نصي أسرع بكثير
 #  من difflib) و datasketch (MinHash/LSH لتفادي مقارنة كل خبر بكل خبر
@@ -224,6 +226,18 @@ TABLE_NAME = "posts"
 MAX_RETRIES = 6
 MAX_BACKOFF = 60
 REQUEST_TIMEOUT = 60
+# Gemini request/lease policy. The lease is derived from the maximum HTTP
+# timeout plus a margin; the SQL function validates the resulting value.
+GEMINI_HTTP_TIMEOUT_SECONDS = 30
+GEMINI_LEASE_MARGIN_SECONDS = 30
+GEMINI_LEASE_DURATION_SECONDS = GEMINI_HTTP_TIMEOUT_SECONDS + GEMINI_LEASE_MARGIN_SECONDS
+GEMINI_TOTAL_BUDGET_SECONDS = 90
+GEMINI_MAX_ATTEMPTS = 15
+GEMINI_PROCESSING_MARGIN_SECONDS = 2.0
+GEMINI_MIN_REQUEST_TIMEOUT_SECONDS = 5.0
+GEMINI_COOLDOWN_SECONDS = 60
+GEMINI_DAILY_COOLDOWN_SECONDS = 6 * 60 * 60
+GEMINI_AUTH_COOLDOWN_SECONDS = 24 * 60 * 60
 
 SUPABASE_IMAGE_BUCKET = "post-images"
 IMAGE_MAX_DIMENSION = 1200
@@ -718,6 +732,7 @@ def _load_gemini_key_groups() -> list[list[str]]:
 
 
 KEY_GROUPS = _load_gemini_key_groups()
+KEY_RUNTIME = GeminiKeyRuntime(SUPABASE_URL, SUPABASE_SERVICE_KEY)
 
 # ══════════════════════════════════════════════════════════════════════
 #  🔑 منطق تدوير المفاتيح/النماذج (تدوير على مراحل متعددة، وليس مرحلتين
@@ -830,19 +845,45 @@ def get_title_embedding(title: str) -> Optional[list[float]]:
     }
 
     for _ in range(len(GEMINI_API_KEYS)):
+        claim = None
         key = GEMINI_API_KEYS[_embedding_key_idx % len(GEMINI_API_KEYS)]
+        key_id = KEY_RUNTIME.key_id(key)
+        if KEY_RUNTIME.enabled:
+            claim = KEY_RUNTIME.claim(GEMINI_API_KEYS, GEMINI_LEASE_DURATION_SECONDS, "embedding")
+            if claim is None and KEY_RUNTIME.backend_healthy:
+                log.warning("  ⚠️  جميع مفاتيح Gemini للتضمين في تهدئة أو محجوزة")
+                return None
+            if claim is not None:
+                claimed_ids = {KEY_RUNTIME.key_id(candidate): candidate for candidate in GEMINI_API_KEYS}
+                key = claimed_ids.get(claim["key_id"])
+                if not key:
+                    KEY_RUNTIME.release(claim["key_id"], claim["lease_token"], service_scope="embedding", reason="key_mapping_missing")
+                    return None
         try:
             RATE_LIMITER.wait()
-            resp = requests.post(EMBEDDING_URL, params={"key": key}, json=body, timeout=30)
+            resp = requests.post(EMBEDDING_URL, params={"key": key}, json=body, timeout=GEMINI_HTTP_TIMEOUT_SECONDS)
             if resp.status_code == 429:
+                if claim:
+                    KEY_RUNTIME.release(claim["key_id"], claim["lease_token"], status=429, cooldown_seconds=GEMINI_COOLDOWN_SECONDS, reason="rate_limit", service_scope="embedding", model=EMBEDDING_MODEL)
+                _embedding_key_idx += 1
+                continue
+            if resp.status_code in (401, 403):
+                if claim:
+                    KEY_RUNTIME.release(claim["key_id"], claim["lease_token"], status=resp.status_code, cooldown_seconds=GEMINI_AUTH_COOLDOWN_SECONDS, reason="key_auth_failure", service_scope="embedding", model=EMBEDDING_MODEL)
                 _embedding_key_idx += 1
                 continue
             resp.raise_for_status()
             values = resp.json().get("embedding", {}).get("values")
             if not values:
+                if claim:
+                    KEY_RUNTIME.release(claim["key_id"], claim["lease_token"], status=200, service_scope="embedding", model=EMBEDDING_MODEL)
                 return None
+            if claim:
+                KEY_RUNTIME.release(claim["key_id"], claim["lease_token"], success=True, status=200, service_scope="embedding", model=EMBEDDING_MODEL)
             return values[:EMBEDDING_DIM]
         except requests.RequestException as e:
+            if claim:
+                KEY_RUNTIME.release(claim["key_id"], claim["lease_token"], service_scope="embedding", model=EMBEDDING_MODEL, error=type(e).__name__)
             log.warning(f"  ⚠️  فشل جلب embedding للعنوان: {e}")
             _embedding_key_idx += 1
 
@@ -862,6 +903,21 @@ def _cosine_similarity(a: list[float], b: list[float]) -> float:
 
 
 class DailyQuotaExceeded(Exception):
+    pass
+
+
+class RateLimited(Exception):
+    def __init__(self, daily: bool = False, retry_delay: Optional[float] = None):
+        super().__init__('Gemini rate limited')
+        self.daily = daily
+        self.retry_delay = retry_delay
+
+
+class ProviderTransientError(Exception):
+    pass
+
+
+class AllGeminiKeysCoolingDown(Exception):
     pass
 
 
@@ -3594,7 +3650,7 @@ def _parse_429(resp) -> tuple[bool, Optional[float]]:
     return is_daily, retry_delay
 
 
-def call_gemini(prompt_text: str, schema: dict = None) -> str:
+def call_gemini(prompt_text: str, schema: dict = None, timeout_seconds: Optional[float] = None) -> str:
     gen_config = {
         "temperature": 0.4,
         "maxOutputTokens": 32768,
@@ -3603,141 +3659,154 @@ def call_gemini(prompt_text: str, schema: dict = None) -> str:
     }
     body = {"contents": [{"parts": [{"text": prompt_text}]}], "generationConfig": gen_config}
     headers = {"Content-Type": "application/json", "x-goog-api-key": current_key()}
+    timeout = max(1.0, float(timeout_seconds or GEMINI_HTTP_TIMEOUT_SECONDS))
+    try:
+        RATE_LIMITER.wait()
+        resp = requests.post(model_url(), headers=headers, json=body, timeout=timeout)
+        if resp.status_code == 429:
+            is_daily, retry_delay = _parse_429(resp)
+            raise RateLimited(is_daily, retry_delay)
+        if resp.status_code in (401, 403):
+            raise KeyForbidden()
+        if resp.status_code == 404:
+            raise ModelUnavailable()
+        if resp.status_code in (500, 502, 503, 504):
+            raise ProviderTransientError(f"Gemini HTTP {resp.status_code}")
+        resp.raise_for_status()
+        result = resp.json()
+        if not result.get("candidates"):
+            raise ProviderTransientError("Gemini returned no candidates")
+        parts = result["candidates"][0].get("content", {}).get("parts", [])
+        return "".join(p.get("text", "") for p in parts)
+    except RateLimited:
+        raise
+    except (KeyForbidden, ModelUnavailable, ProviderTransientError):
+        raise
+    except requests.exceptions.Timeout as exc:
+        raise ProviderTransientError("Gemini request timeout") from exc
+    except requests.RequestException as exc:
+        raise ProviderTransientError(type(exc).__name__) from exc
 
-    for attempt in range(1, MAX_RETRIES + 1):
-        try:
-            RATE_LIMITER.wait()
-            resp = requests.post(model_url(), headers=headers, json=body, timeout=120)
-            resp.raise_for_status()
-            r = resp.json()
-            if not r.get("candidates"):
-                time.sleep(5)
-                continue
-            parts = r["candidates"][0].get("content", {}).get("parts", [])
-            return "".join(p.get("text", "") for p in parts)
-        except requests.exceptions.Timeout:
-            time.sleep(15)
-        except requests.exceptions.HTTPError:
-            code = resp.status_code
-            if code == 429:
-                is_daily, retry_delay = _parse_429(resp)
-                if is_daily:
-                    raise DailyQuotaExceeded()
-                wait = min(int(retry_delay or 0) + 1 if retry_delay else 10 * attempt, MAX_BACKOFF)
-                time.sleep(wait)
-            elif code in (500, 503):
-                time.sleep(20)
-            elif code == 404:
-                raise ModelUnavailable()
-            elif code in (401, 403):
-                raise KeyForbidden()
-            else:
-                raise
-        except DailyQuotaExceeded:
-            raise
-        except ModelUnavailable:
-            raise
-        except KeyForbidden:
-            raise
-        except Exception:
-            if attempt < MAX_RETRIES:
-                time.sleep(10)
-            else:
-                raise
-    raise ModelUnavailable()
+def _set_current_key_by_id(key_id: str) -> bool:
+    for group_index, group in enumerate(KEY_GROUPS):
+        for key_index, value in enumerate(group):
+            if KEY_RUNTIME.key_id(value) == key_id:
+                global _current_group_idx, _current_key_idx, _model_stage_idx
+                _current_group_idx = group_index
+                _current_key_idx = key_index
+                return True
+    return False
+
+
+def _release_claim(claim: Optional[dict[str, str]], **kwargs) -> None:
+    if claim:
+        KEY_RUNTIME.release(claim["key_id"], claim["lease_token"], **kwargs)
+
+
+def _advance_legacy_key() -> None:
+    """Preserve the original in-process rotation when Supabase is unavailable."""
+    global _current_group_idx, _current_key_idx, _model_stage_idx
+    current_group = KEY_GROUPS[_current_group_idx]
+    if NIGHT_MODE:
+        if _current_key_idx > 0:
+            _current_key_idx -= 1
+        elif _current_group_idx > 0:
+            _current_group_idx -= 1
+            _current_key_idx = len(KEY_GROUPS[_current_group_idx]) - 1
+        else:
+            raise AllGeminiKeysCoolingDown("استُنفدت مفاتيح Gemini المحلية")
+    else:
+        if _current_key_idx + 1 < len(current_group):
+            _current_key_idx += 1
+        elif _current_group_idx + 1 < len(KEY_GROUPS):
+            _current_group_idx += 1
+            _current_key_idx = 0
+        else:
+            raise AllGeminiKeysCoolingDown("استُنفدت مفاتيح Gemini المحلية")
+    _model_stage_idx = 0
 
 
 def call_with_rotation(prompt_text: str, schema: dict = None) -> str:
     global _current_group_idx, _current_key_idx, _model_stage_idx
-    while True:
-        current_group = KEY_GROUPS[_current_group_idx]
+    if not KEY_GROUPS:
+        raise RuntimeError("لا توجد مفاتيح Gemini مهيأة")
+    all_keys = [key for group in KEY_GROUPS for key in group]
+    deadline = time.monotonic() + GEMINI_TOTAL_BUDGET_SECONDS
+    attempts = 0
+    last_error: Optional[Exception] = None
+
+    while attempts < GEMINI_MAX_ATTEMPTS:
+        remaining = deadline - time.monotonic()
+        if remaining <= GEMINI_PROCESSING_MARGIN_SECONDS + GEMINI_MIN_REQUEST_TIMEOUT_SECONDS:
+            break
+
+        claim = None
+        if KEY_RUNTIME.enabled:
+            claim = KEY_RUNTIME.claim(all_keys, GEMINI_LEASE_DURATION_SECONDS, "generation")
+            if claim is None and KEY_RUNTIME.backend_healthy:
+                raise AllGeminiKeysCoolingDown("جميع مفاتيح Gemini في تهدئة أو محجوزة")
+            if claim is not None and not _set_current_key_by_id(claim["key_id"]):
+                _release_claim(claim, service_scope="generation", reason="key_mapping_missing")
+                raise RuntimeError("تعذر مطابقة مفتاح Gemini المحجوز")
+
+        remaining = deadline - time.monotonic()
+        if remaining <= GEMINI_PROCESSING_MARGIN_SECONDS + GEMINI_MIN_REQUEST_TIMEOUT_SECONDS:
+            _release_claim(claim, service_scope="generation", reason="insufficient_remaining_budget")
+            break
+        request_timeout = min(GEMINI_HTTP_TIMEOUT_SECONDS, remaining - GEMINI_PROCESSING_MARGIN_SECONDS)
+        if request_timeout < GEMINI_MIN_REQUEST_TIMEOUT_SECONDS:
+            _release_claim(claim, service_scope="generation", reason="request_timeout_below_minimum")
+            break
+
+        attempts += 1
+        model = current_model()
+        key_id = claim["key_id"] if claim else KEY_RUNTIME.key_id(current_key())
         try:
-            return call_gemini(prompt_text, schema)
-        except (DailyQuotaExceeded, ModelUnavailable, KeyForbidden) as e:
-            group_label = f"مجموعة {_current_group_idx + 1}/{len(KEY_GROUPS)}"
-            if isinstance(e, ModelUnavailable):
-                log.warning(
-                    f"  ⚠️  النموذج غير متاح لهذا المفتاح (404): {current_model()} "
-                    f"[{group_label} - مفتاح {_current_key_idx + 1}/{len(current_group)}]"
-                )
-            elif isinstance(e, KeyForbidden):
-                log.warning(
-                    f"  🚫 المفتاح مرفوض (401/403): {current_model()} "
-                    f"[{group_label} - مفتاح {_current_key_idx + 1}/{len(current_group)}]"
-                )
+            result = call_gemini(prompt_text, schema, timeout_seconds=request_timeout)
+            _release_claim(claim, success=True, status=200, service_scope="generation", model=model)
+            return result
+        except (RateLimited, DailyQuotaExceeded) as exc:
+            last_error = exc
+            daily = isinstance(exc, DailyQuotaExceeded) or bool(getattr(exc, "daily", False))
+            cooldown = GEMINI_DAILY_COOLDOWN_SECONDS if daily else GEMINI_COOLDOWN_SECONDS
+            _release_claim(claim, status=429, cooldown_seconds=cooldown, reason="daily_quota" if daily else "rate_limit", service_scope="generation", model=model)
+            log.warning("  🛑 Gemini rate limit؛ الانتقال إلى مفتاح آخر%s", " (حصة يومية)" if daily else "")
+            if claim is None:
+                _advance_legacy_key()
             else:
-                log.warning(
-                    f"  🛑 انتهت الحصة اليومية ({current_model()}) "
-                    f"[{group_label} - مفتاح {_current_key_idx + 1}/{len(current_group)}]"
-                )
-
-            if NIGHT_MODE:
-                if _model_stage_idx + 1 < len(MODEL_CASCADE):
-                    _model_stage_idx += 1
-                    log.warning(
-                        f"  🌙 الانتقال إلى النموذج الليلي التالي {current_model()} "
-                        f"للمفتاح نفسه ({_model_stage_idx + 1}/{len(MODEL_CASCADE)})."
-                    )
-                    continue
-                if _current_key_idx > 0:
-                    _current_key_idx -= 1
-                    _model_stage_idx = 0
-                    log.warning(
-                        f"  🌙 استُنفدت نماذج المفتاح الحالي — الانتقال إلى "
-                        f"المفتاح {_current_key_idx + 1}/{len(current_group)} "
-                        f"بدءاً من {current_model()}."
-                    )
-                    continue
-                if _current_group_idx > 0:
-                    _current_group_idx -= 1
-                    _current_key_idx = len(KEY_GROUPS[_current_group_idx]) - 1
-                    _model_stage_idx = 0
-                    log.warning(
-                        f"  🌙 استُنفدت المجموعة الحالية — الانتقال إلى "
-                        f"المجموعة {_current_group_idx + 1}/{len(KEY_GROUPS)} "
-                        f"من آخر مفتاح وبدءاً من {current_model()}."
-                    )
-                    continue
-                log.error("  ❌ استُنفدت كل مجموعات ومفاتيح ونماذج الفترة الليلية بالكامل.")
-                raise
-
+                _model_stage_idx = 0
+        except KeyForbidden as exc:
+            last_error = exc
+            _release_claim(claim, status=403, cooldown_seconds=GEMINI_AUTH_COOLDOWN_SECONDS, reason="key_auth_failure", service_scope="generation", model=model)
+            if claim is None:
+                _advance_legacy_key()
+            else:
+                _model_stage_idx = 0
+        except ModelUnavailable as exc:
+            last_error = exc
+            _release_claim(claim, status=404, service_scope="generation", model=model)
             if _model_stage_idx + 1 < len(MODEL_CASCADE):
-                # النهار: ننتقل للنموذج التالي مع إبقاء المفتاح نفسه.
                 _model_stage_idx += 1
-                log.warning(
-                    f"  🔄 الانتقال إلى النموذج النهاري التالي {current_model()} "
-                    f"للمفتاح نفسه ({_model_stage_idx + 1}/{len(MODEL_CASCADE)})."
-                )
-                continue
-
-            if _current_key_idx + 1 < len(current_group):
-                # النهار: بعد استنفاد جميع النماذج، ننتقل للمفتاح التالي
-                # ونبدأ معه النماذج من البداية.
-                _current_key_idx += 1
+            else:
                 _model_stage_idx = 0
-                log.warning(
-                    f"  🔑 استُنفدت نماذج المفتاح السابق — الانتقال إلى "
-                    f"المفتاح {_current_key_idx + 1}/{len(current_group)} "
-                    f"بدءاً من {current_model()}."
-                )
-                continue
-            if _current_group_idx + 1 < len(KEY_GROUPS):
-                _current_group_idx += 1
-                _current_key_idx = 0
+        except ProviderTransientError as exc:
+            last_error = exc
+            _release_claim(claim, service_scope="generation", model=model, error=type(exc).__name__)
+            if claim is None:
+                _advance_legacy_key()
+            else:
                 _model_stage_idx = 0
-                log.warning(
-                    f"  🔑 استُنفدت المجموعة الحالية — الانتقال إلى "
-                    f"المجموعة {_current_group_idx + 1}/{len(KEY_GROUPS)} "
-                    f"من أول مفتاح وبدءاً من {current_model()}."
-                )
-                continue
-            # استُنفدت كل المجموعات وكل المفاتيح على كل النماذج — لا مزيد
-            # من الخيارات لهذا التشغيل، تُرفع الاستثناء للمتصل.
-            log.error(
-                f"  ❌ استُنفدت كل مجموعات المفاتيح وكل النماذج — لا مزيد من الخيارات."
-            )
-            raise
+        except Exception as exc:
+            last_error = exc
+            _release_claim(claim, service_scope="generation", model=model, error=type(exc).__name__)
+            if claim is None:
+                _advance_legacy_key()
+            else:
+                _model_stage_idx = 0
 
+    if last_error:
+        raise last_error
+    raise ProviderTransientError("Gemini rotation budget exhausted")
 
 
 def rewrite_article(title: str, body: str, category: str = "") -> Optional[dict]:

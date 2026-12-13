@@ -1,8 +1,10 @@
 import importlib.util
+import sys
 from datetime import datetime
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
+sys.path.insert(0, str(ROOT))
 SPEC = importlib.util.spec_from_file_location("hasad_news_bot_fixed", ROOT / "hasad_news_bot_fixed.py")
 MODULE = importlib.util.module_from_spec(SPEC)
 SPEC.loader.exec_module(MODULE)
@@ -28,7 +30,7 @@ def test_day_switches_to_next_group(monkeypatch=None):
     reset_rotation([["a1"], ["b1"]], night_mode=False)
     seen = []
 
-    def fail_once_then_succeed(prompt, schema=None):
+    def fail_once_then_succeed(prompt, schema=None, timeout_seconds=None):
         seen.append((MODULE._current_group_idx, MODULE._current_key_idx))
         if len(seen) == 1:
             raise MODULE.DailyQuotaExceeded()
@@ -47,7 +49,7 @@ def test_night_switches_to_previous_group():
     reset_rotation([["a1"], ["b1"]], night_mode=True)
     seen = []
 
-    def fail_once_then_succeed(prompt, schema=None):
+    def fail_once_then_succeed(prompt, schema=None, timeout_seconds=None):
         seen.append((MODULE._current_group_idx, MODULE._current_key_idx))
         if len(seen) == 1:
             raise MODULE.DailyQuotaExceeded()
