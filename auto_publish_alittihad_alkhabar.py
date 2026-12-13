@@ -92,8 +92,15 @@ from hasad_news_bot_fixed import (
     HEADLINE_DESIGN_ENABLED,
     update_published_post_cover_image,
     update_published_post_video_url,
+    sb_headers,
+    SUPABASE_URL,
+    TABLE_NAME,
+    REQUEST_TIMEOUT,
+    YEMEN_TZ,
 )
 import json
+import requests
+from datetime import datetime, timezone
 from telegram_source import (
     TelegramFileTooLargeError,
     clear_pending_twitter_triggers,
@@ -467,6 +474,70 @@ SELECTED_FEEDS = {
     RSS_SKYNEWS_WORLD_URL: WORLD_CATEGORY,
 }
 
+# ══════════════════════════════════════════════════════════════════════
+#  🔢 الحد اليومي لعدد الأخبار المنشورة لكل قسم (من فيدات RSS فقط)
+#  اليوم = من 00:00 إلى 23:59 بتوقيت اليمن (UTC+3).
+#  أي قسم غير مذكور هنا = بلا حد. للتعديل غيّر الأرقام فقط.
+# ══════════════════════════════════════════════════════════════════════
+DAILY_CATEGORY_LIMITS = {
+    TECH_CATEGORY: 2,    # منوعات وتكنولوجيا
+    WORLD_CATEGORY: 5,   # أخبار العالم
+}
+
+
+def count_published_today(category_name: str) -> Optional[int]:
+    """عدد أخبار البوت التي أُدخلت اليوم (بتوقيت اليمن) في القسم.
+    يعتمد على جدول bot_post_inserts الذي يملؤه مشغّل في قاعدة البيانات لحظة
+    إدخال كل خبر آلي، فلا تؤثر عليه تعديلات المحررين. حذف الخبر يخرجه من العدّ.
+    يرجع None عند الفشل حتى لا يُتجاوز الحد بالخطأ."""
+    category_id = get_category_id(category_name)
+    if not category_id:
+        return None
+    day_start = datetime.now(YEMEN_TZ).replace(hour=0, minute=0, second=0, microsecond=0)
+    try:
+        r = requests.get(
+            f"{SUPABASE_URL}/rest/v1/bot_post_inserts",
+            headers=sb_headers(),
+            params={
+                "select": "post_id",
+                "category_id": f"eq.{category_id}",
+                "inserted_at": f"gte.{day_start.astimezone(timezone.utc).isoformat()}",
+                "limit": "1000",
+            },
+            timeout=REQUEST_TIMEOUT,
+        )
+        if r.status_code != 200:
+            log.warning("⚠️  تعذّر عدّ أخبار اليوم لقسم %s [%s]", category_name, r.status_code)
+            return None
+        return len(r.json())
+    except Exception as exc:
+        log.warning("⚠️  تعذّر عدّ أخبار اليوم لقسم %s: %s", category_name, exc)
+        return None
+
+
+def apply_daily_category_limits(items: list[dict]) -> list[dict]:
+    """يقصّ الأخبار الجديدة لكل قسم بحسب ما تبقّى من حده اليومي (الأحدث أولاً).
+    أخبار Telegram غير مشمولة. الأخبار المقصوصة لا تُحفظ ولا تُحظر."""
+    items = sorted(items, key=lambda it: it["pub_date"], reverse=True)
+    remaining: dict[str, Optional[int]] = {}
+    kept = []
+    for it in items:
+        cat = it.get("category")
+        limit = DAILY_CATEGORY_LIMITS.get(cat)
+        if limit is None or it.get("_telegram_source") or it.get("_telegram_media_source"):
+            kept.append(it)
+            continue
+        if cat not in remaining:
+            done = count_published_today(cat)
+            remaining[cat] = None if done is None else max(limit - done, 0)
+            log.info("🔢 قسم %s: الحد اليومي %s، نُشر اليوم %s، المتبقي %s", cat, limit, done, remaining[cat])
+        if not remaining[cat]:  # None (فشل العدّ) أو 0 → لا نشر
+            continue
+        remaining[cat] -= 1
+        kept.append(it)
+    return kept
+
+
 EXTENDED_RESPONSE_SCHEMA = {
     "type": "OBJECT",
     "properties": {
@@ -691,6 +762,8 @@ def run():
             _process_duplicate_telegram_media(duplicate_media_items)
             or telegram_retry_required
         )
+
+    new_items = apply_daily_category_limits(new_items)
 
     # ─────────────────────────────────────────────────────────────
     # 🖼️ فيدات سكاي نيوز (الرياضة والتكنولوجيا) تزوّد رابط صورة مصغّرة
