@@ -53,7 +53,7 @@ begin
   select distinct candidate
   from unnest(p_key_ids) as input(candidate)
   where candidate ~ '^[0-9a-f]{64}$'
-  on conflict (key_id) do nothing;
+  on conflict on constraint gemini_key_runtime_pkey do nothing;
 
   select r.key_id
     into v_key_id
