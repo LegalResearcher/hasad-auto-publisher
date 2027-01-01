@@ -759,18 +759,25 @@ FALLBACK_MODEL = "gemini-3.5-flash"
 # (3.6)، ثم 3.5، ثم 2.5 (الجيل الأقدم)، ثم نسخ flash-lite الاقتصادية
 # من الأحدث للأقدم، وأخيراً gemini-2.5-pro كملاذ أخير (أبطأ وأغلى، لكنه
 # لا يزال يعمل لو استُنفدت كل خيارات flash على كل المفاتيح).
-DAY_MODEL_CASCADE = [
-    PRIMARY_MODEL,           # gemini-3.6-flash
-    FALLBACK_MODEL,          # gemini-3.5-flash
-    "gemini-3.8-flash",
+# النماذج الاحتياطية: لا تُستخدم إلا بعد تعذّر جميع النماذج الأساسية
+# على جميع المفاتيح المتاحة (وليس على المفتاح الحالي فقط).
+RESERVE_MODELS = [
     "gemini-3.5-flash-lite",
     "gemini-3.1-flash-lite",
 ]
 
-NIGHT_MODEL_CASCADE = [
-    "gemini-3.1-flash-lite",
-    "gemini-3.5-flash-lite",
+DAY_PRIMARY_CASCADE = [
+    PRIMARY_MODEL,           # gemini-3.6-flash
+    FALLBACK_MODEL,          # gemini-3.5-flash
+    "gemini-3.8-flash",
 ]
+
+DAY_MODEL_CASCADE = DAY_PRIMARY_CASCADE + RESERVE_MODELS
+
+# ليلًا لا توجد نماذج أساسية، فتبقى الاحتياطية هي المتاحة الوحيدة.
+NIGHT_PRIMARY_CASCADE: list[str] = []
+
+NIGHT_MODEL_CASCADE = RESERVE_MODELS
 
 def is_night_mode(now_yemen: Optional[datetime] = None) -> bool:
     """الفترة الليلية: من 00:00 حتى 13:59 بتوقيت اليمن."""
@@ -783,6 +790,7 @@ def is_night_mode(now_yemen: Optional[datetime] = None) -> bool:
 _now_yemen = datetime.now(YEMEN_TZ)
 NIGHT_MODE = is_night_mode(_now_yemen)
 MODEL_CASCADE = NIGHT_MODEL_CASCADE if NIGHT_MODE else DAY_MODEL_CASCADE
+PRIMARY_CASCADE = NIGHT_PRIMARY_CASCADE if NIGHT_MODE else DAY_PRIMARY_CASCADE
 _current_group_idx = len(KEY_GROUPS) - 1 if KEY_GROUPS and NIGHT_MODE else 0
 _current_key_idx = (
     len(KEY_GROUPS[_current_group_idx]) - 1
@@ -3734,16 +3742,27 @@ def _advance_legacy_key() -> None:
     _model_stage_idx = 0
 
 
-def _pick_model(key_id: str, failed: set, missing: set, last_resort: bool) -> Optional[str]:
-    """أول نموذج غير مهدّأ لهذا المفتاح؛ المهدّأ لا يُستخدم إلا كملاذ أخير."""
+def _pick_model(key_id: str, failed: set, missing: set, last_resort: bool, allow_reserve: bool = False) -> Optional[str]:
+    """أول نموذج غير مهدّأ لهذا المفتاح؛ المهدّأ لا يُستخدم إلا كملاذ أخير.
+
+    النماذج الاحتياطية (RESERVE_MODELS) لا تُنتقى إلا عند allow_reserve=True،
+    أي بعد تعذّر جميع النماذج الأساسية على جميع المفاتيح في هذا الاستدعاء.
+    """
     usable = [m for m in MODEL_CASCADE if m not in missing and (key_id, m) not in failed]
-    if not usable:
+    if not PRIMARY_CASCADE:
+        # وضع ليلي: لا نماذج أساسية أصلًا، فالاحتياطية هي المتاحة الوحيدة.
+        allowed = usable
+    elif allow_reserve:
+        allowed = usable
+    else:
+        allowed = [m for m in usable if m not in RESERVE_MODELS]
+    if not allowed:
         return None
     cooling = KEY_RUNTIME.model_cooldowns(key_id)
-    healthy = [m for m in usable if m not in cooling]
+    healthy = [m for m in allowed if m not in cooling]
     if healthy:
         return healthy[0]
-    return min(usable, key=lambda m: cooling[m]) if last_resort else None
+    return min(allowed, key=lambda m: cooling[m]) if last_resort else None
 
 
 def call_with_rotation(prompt_text: str, schema: dict = None) -> str:
@@ -3758,6 +3777,7 @@ def call_with_rotation(prompt_text: str, schema: dict = None) -> str:
     missing: set = set()      # نماذج أعادت 404 في هذا الاستدعاء
     exhausted: set = set()    # مفاتيح بلا نموذج متاح
     last_resort = False
+    reserve_phase = not PRIMARY_CASCADE  # ليليًا: الاحتياطية متاحة من البداية
     sticky: Optional[str] = None  # نبقى على هذا المفتاح للنموذج التالي
     avoid: set = set()            # مفاتيح فشلت بخطأ مؤقت
 
@@ -3781,6 +3801,12 @@ def call_with_rotation(prompt_text: str, schema: dict = None) -> str:
                 if avoid:
                     avoid.clear()
                     continue
+                if exhausted and not reserve_phase:
+                    # استُنفدت الأساسية على كل المفاتيح -> فتح المرحلة الاحتياطية
+                    reserve_phase = True
+                    exhausted.clear()
+                    log.warning("  🛟 تعذّرت جميع النماذج الأساسية على كل المفاتيح؛ الانتقال إلى النماذج الاحتياطية")
+                    continue
                 if exhausted and not last_resort:
                     last_resort = True
                     exhausted.clear()
@@ -3792,7 +3818,7 @@ def call_with_rotation(prompt_text: str, schema: dict = None) -> str:
                 _release_claim(claim, service_scope="generation", reason="key_mapping_missing")
                 raise RuntimeError("تعذر مطابقة مفتاح Gemini المحجوز")
             if claim is not None:
-                picked = _pick_model(claim["key_id"], failed, missing, last_resort)
+                picked = _pick_model(claim["key_id"], failed, missing, last_resort, allow_reserve=reserve_phase)
                 if picked is None:
                     exhausted.add(claim["key_id"])
                     sticky = None
@@ -3830,13 +3856,29 @@ def call_with_rotation(prompt_text: str, schema: dict = None) -> str:
             if claim:
                 sticky = key_id
             else:
-                # بدون Supabase: النموذج التالي على نفس المفتاح ثم المفتاح التالي
+                # بدون Supabase: النموذج الأساسي التالي على نفس المفتاح، ثم
+                # المفتاح التالي؛ ولا تُفتح الاحتياطية إلا بعد استنفاد
+                # الأساسية على آخر مفتاح (واستثناء الليلي حيث لا أساسية).
                 rest = [i for i in range(_model_stage_idx + 1, len(MODEL_CASCADE))
-                        if MODEL_CASCADE[i] not in missing]
+                        if MODEL_CASCADE[i] not in missing
+                        and (reserve_phase or MODEL_CASCADE[i] not in RESERVE_MODELS
+                             or not PRIMARY_CASCADE)]
                 if rest:
                     _model_stage_idx = rest[0]
                 else:
-                    _advance_legacy_key()
+                    try:
+                        _advance_legacy_key()
+                    except AllGeminiKeysCoolingDown:
+                        if not reserve_phase and PRIMARY_CASCADE:
+                            reserve_phase = True
+                            _current_group_idx = len(KEY_GROUPS) - 1 if NIGHT_MODE else 0
+                            _current_key_idx = (len(KEY_GROUPS[_current_group_idx]) - 1
+                                                if NIGHT_MODE else 0)
+                            _model_stage_idx = next(
+                                i for i, m in enumerate(MODEL_CASCADE) if m in RESERVE_MODELS)
+                            log.warning("  🛟 تعذّرت جميع النماذج الأساسية على كل المفاتيح؛ الانتقال إلى النماذج الاحتياطية")
+                        else:
+                            raise
         except KeyForbidden as exc:
             last_error = exc
             sticky = None
@@ -3850,8 +3892,22 @@ def call_with_rotation(prompt_text: str, schema: dict = None) -> str:
             missing.add(model)
             sticky = key_id if claim else None
             _release_claim(claim, status=404, service_scope="generation", model=model)
-            if _model_stage_idx + 1 < len(MODEL_CASCADE):
-                _model_stage_idx += 1
+            _next = _model_stage_idx + 1
+            if (claim is None and PRIMARY_CASCADE and not reserve_phase
+                    and _next < len(MODEL_CASCADE)
+                    and MODEL_CASCADE[_next] in RESERVE_MODELS):
+                try:
+                    _advance_legacy_key()
+                except AllGeminiKeysCoolingDown:
+                    reserve_phase = True
+                    _current_group_idx = len(KEY_GROUPS) - 1 if NIGHT_MODE else 0
+                    _current_key_idx = (len(KEY_GROUPS[_current_group_idx]) - 1
+                                        if NIGHT_MODE else 0)
+                    _model_stage_idx = next(
+                        i for i, m in enumerate(MODEL_CASCADE) if m in RESERVE_MODELS)
+                    log.warning("  🛟 تعذّرت جميع النماذج الأساسية على كل المفاتيح؛ الانتقال إلى النماذج الاحتياطية")
+            elif _next < len(MODEL_CASCADE):
+                _model_stage_idx = _next
             else:
                 _model_stage_idx = 0
         except ProviderTransientError as exc:
